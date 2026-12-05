@@ -1,147 +1,82 @@
-# MicroOS PXE Fleet
+# Home Assistant Raspberry Pi PXE Fleet
 
-Install openSUSE MicroOS Container Host over the network on `aarch64` and
-`x86_64` UEFI clients. Home Stack runs the HTTP boot service as a Podman
-container. iPXE selects the client profile by Ethernet MAC address, KIWI
-installs MicroOS to a client-local disk, and Combustion applies that client's SSH
-keys, Podman Quadlets, and optional RPM packages and repositories on first boot.
+A Home Assistant add-on for Raspberry Pi network boot: 32-bit Pi 1/2 and
+64-bit Pi 3/4/5. An optional [SD retry loader](boot-media/README.md) supports
+Pi 1, 2, 3B, 3B+ and 4 when the server may start later than the clients. Its firmware
+and loader update through A/B slots only when their contents change. The add-on serves
+versioned Raspberry Pi OS Lite roots over NFSv4 and boot files over TFTP, and runs
+applications from signed APT repositories, OCI images using Podman, or both.
 
-Clients need a disk that their firmware and MicroOS can boot. After installation,
-they boot from that disk and use its Btrfs snapshots for OS updates and rollback.
-Choose network boot explicitly to install. Stock Raspberry Pi EEPROM network
-boot uses a different process. A Pi would need a separately qualified UEFI, iPXE,
-and local MicroOS boot path for its exact hardware. [openSUSE Pi 5 announcement](https://news.opensuse.org/2025/11/04/raspberrypi5-opensuse/)
+Each client chooses its storage mode **when first registered**:
 
-## Prepare a boot bundle
+- `os_storage: nfs` (default): a writable NFS OS root, separate persistent NFS
+  appdata, and Podman images on an ext4 file backed by NFS. Changes survive reboot.
+- `os_storage: ram`: the complete OS is copied into RAM during boot, then NFS is
+  unmounted. Appdata and Podman storage use separate RAM filesystems. Once apps
+  have started, an NFS/controller outage does not stop them. All runtime data and
+  updates disappear on reboot; every boot needs the server again.
 
-1. Download the openSUSE **ContainerHost-SelfInstall** `.install.tar` for each
-   client architecture, with its `.sha256` and `.sha256.asc`. Verify the checksum
-   signature using a trusted openSUSE signing key and use the verified archive
-   SHA-256 in the fleet configuration. Place the archives in `downloads/`.
-   [ARM64 downloads](https://download.opensuse.org/ports/aarch64/tumbleweed/appliances/)
-   [x86-64 downloads](https://download.opensuse.org/tumbleweed/appliances/)
-2. Copy `examples/fleet.json` to `examples/fleet.local.json` and edit it. Set
-   `base_url` to the Home Stack address and a unique `/fleet/<release>` path.
-   Enter the boot NIC MAC, hostname and architecture for each client, and the SSH
-   public keys that should have root access. File paths are relative to the JSON.
-3. List the desired `.container`, `.volume` and `.network` Quadlets per client.
-   Use fully qualified registry references and `[Install] WantedBy=multi-user.target`
-   on services that should run at boot. `AutoUpdate=registry` opts a container into
-   updates. Use a named volume or a persistent bind mount for application data.
-   Keep credentials out of the boot bundle and provision them on the client.
-   [Quadlet reference](https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html)
-4. For clients that need host packages, set `rpm.packages` and optionally select
-   custom repositories as described in [RPM packages](#rpm-packages).
+Later edits to `os_storage` are ignored and logged. Existing clients remain in
+NFS mode. There is no storage migration or RAM-to-NFS writeback. RAM mode needs
+space for the complete prepared OS, containers, application data and processes;
+use NFS mode on boards without sufficient memory.
 
-Run from the checkout with Python 3.9 or newer. The output directory name must
-match the last segment of `base_url` when using the Home Stack publishing script.
+The add-on installs OS updates and initial APT applications on its own local disk,
+using QEMU when necessary. It publishes a new generation and reboots the Pi after
+the build succeeds; it never runs host-side APT against a root used by a client.
+Neither mode needs local client storage. See the [storage settings](pxe_fleet/DOCS.md#client-storage-mode)
+for RAM limits and update behavior.
 
-```sh
-python3 -m pxe_fleet --config examples/fleet.local.json --output dist/microos-20261202
+```mermaid
+flowchart LR
+    Upstream[Upstream image checksum] --> Cache[Prepared OS cache on add-on disk]
+    Apt[OS APT repositories] --> Cache
+    Cache --> Build[Private host-side build with QEMU as needed]
+    Build --> Boot[Matching immutable TFTP payload]
+    Build --> Root[Per-client OS generation]
+    Boot --> Pi[Pi boot]
+    Root --> Pi
+    Pi --> NFS[NFS mode: persistent root, data and Podman]
+    Pi --> RAM[RAM mode: copy OS, disconnect NFS, volatile data and Podman]
 ```
 
-## Deploy on Home Stack
+Every day by default, the add-on checks the official Lite image checksum and APT
+repositories for each configured architecture. A fresh image download/extraction
+and base build happens only on first use or a changed upstream SHA256. The verified
+hash and updated base are retained. With an unchanged hash, APT checks the prepared
+base; only package or builder changes cause a private update and boot-file rebuild.
+An unchanged result creates no generation and requests no reboot.
 
-1. Append the object in [examples/home-stack-app.json](examples/home-stack-app.json)
-   to `apps` in your `home-stack` build configuration. Deploy it through Home Stack
-   and confirm `home-stack-pxe-fleet` is running. Its normal controller manages
-   NGINX and opens TCP 8088. The container can run on ARM64 while serving either
-   client architecture.
-2. Transfer the prepared directory and publishing script to the MicroOS host,
-   preserving the kernel symlink. Run the script there as root. It locates the
-   container's active data mount and places the bundle there while holding the
-   Home Stack maintenance lock. Fetch `boot.ipxe` from the provisioning network.
+This uses checksum gating rather than guessing major versions from image filenames.
+A same-release image refresh with a new hash can therefore trigger a clean build;
+new major Raspberry Pi OS releases also do. APT applications and mutable container
+tags update hourly on clients, using their selected storage mode.
 
-   ```sh
-   sudo bash scripts/publish-home-stack.sh dist/microos-20261202
-   curl -f http://192.0.2.10:8088/fleet/microos-20261202/boot.ipxe
-   ```
+**Experimental:** the automated checks exercise Linux image construction and
+network filesystems. Physical Pi boot and Home Assistant OS integration still
+need hardware validation. There is no migration layer for the previous Docker
+fleet add-on.
 
-3. In your existing DHCP/PXE service, give UEFI clients the architecture-matched
-   iPXE `snponly.efi` as their first boot file. Serve that binary over the existing
-   TFTP service, or use firmware HTTP Boot if available. When DHCP sees the `iPXE`
-   user class, return the full `boot.ipxe` HTTP URL instead, so iPXE chains to the
-   bundle. This flow assumes UEFI trusts the selected iPXE and kernel chain. Use an
-   isolated or trusted provisioning network because clients execute the served
-   boot files and scripts. [iPXE chainloading and DHCP configuration](https://ipxe.org/howto/chainloading)
-4. Put local disk first in the client boot order and select network boot for the
-   install. The menu defaults to **Continue firmware boot**. Choose **Install
-   MicroOS** and confirm the destination in KIWI. Installation erases that disk.
-   KIWI hands off to the installed system with the per-client Combustion URL.
-   After first boot, sign in with the configured SSH key and verify the containers.
-   Select the installed disk for the next boot. Rescan boot devices in firmware
-   if its boot menu was populated before the disk was installed.
-   [KIWI network deployment](https://osinside.github.io/kiwi/building_images/build_expandable_disk.html#network-deployment)
+## Install
 
-Publish new installer snapshots or provisioning changes under a new release
-directory, then update the DHCP boot URL. Each bundle is immutable once published.
-Existing clients get OS and registry updates directly. Apply Quadlet changes to
-installed clients through their normal administration workflow.
+1. Add this repository to Home Assistant's add-on/app store repositories and
+   install **Raspberry Pi PXE Fleet** on an ARM64 or x86-64 host.
+2. Disable Protection mode. NFS, loop mounts and offline builds need elevated
+   access. The add-on registers QEMU binfmt interpreters when cross-building
+   client OS images.
+3. Copy [examples/fleet.yaml](examples/fleet.yaml) into the add-on's public
+   configuration directory as `fleet.yaml`. Set real server/client addresses,
+   your LAN DNS server and each Pi's serial number. Leave the add-on's
+   `config_file` option set to `fleet.yaml`.
+4. Choose native Ethernet boot or prepare the optional
+   [SD retry card](boot-media/README.md). Configure DHCP reservations for each Pi.
+   For native boot, point your DHCP/ProxyDHCP service at the Home Assistant host
+   for TFTP and enable network boot in the Pi's bootloader. SD boot only needs the
+   reservation and the server address embedded in its card. DHCP is provided by
+   your network, not this add-on.
+5. Start the add-on, wait for a boot target to be published in its log, then boot
+   the Pis. Restart the add-on after editing `fleet.yaml`.
 
-## Updates and rollback
-
-| Component | Mechanism |
-| --- | --- |
-| Client OS | MicroOS `transactional-update.timer`, `rebootmgr` and Btrfs snapshots. MicroOS's health checks cover supported OS boot failures. Select a known-good snapshot at the bootloader or run `transactional-update rollback` on a running client. |
-| Client containers | systemd Quadlets and `podman-auto-update.timer`. Podman can restore the previous image when the updated unit fails to start. With a container health check and `Notify=healthy`, startup readiness includes that check. |
-| Boot server image | The Home Stack app controller manages the stock NGINX image as a generic container. |
-
-Container image rollback leaves application volumes at their current contents.
-Back up data separately before updates that can migrate it. [MicroOS transactional updates](https://microos.opensuse.org/blog/2018-04-20-transactionalupdates2/)
-[Podman auto-update and rollback](https://docs.podman.io/en/stable/markdown/podman-auto-update.1.html)
-
-The project-specific code prepares verified KIWI files, generates MAC-specific
-iPXE and Combustion files, and publishes them to the Home Stack data mount.
-That is the glue between the fleet inventory, upstream installer, and the host's
-container. The boot service itself serves static files.
-
-## RPM packages
-
-List package names under each client's `rpm.packages`. For packages from the
-standard MicroOS repositories, that is the only setting you need. You can use RPM
-packages and Quadlets on the same client.
-
-For a custom repository, define it once in the fleet's `rpm_repositories` object
-and list its name under `rpm.repositories` for each client that should use it.
-For example, merge these settings into a fleet configuration.
-
-```json
-{
-  "rpm_repositories": {
-    "tools": {
-      "url": "https://packages.example.net/microos/",
-      "key_file": "keys/fleet-tools.asc"
-    }
-  },
-  "clients": [
-    {
-      "mac": "52:54:00:12:34:56",
-      "hostname": "microos-worker",
-      "arch": "aarch64",
-      "rpm": {
-        "packages": ["jq", "fleet-tools"],
-        "repositories": ["tools"]
-      }
-    }
-  ]
-}
-```
-
-Use an HTTPS RPM-MD base URL for the directory that contains `repodata/`. The
-repository must publish signed metadata and signed RPMs for the client's
-architecture. Verify the signing key fingerprint with the publisher, then save
-the ASCII-armored public key at `key_file`, relative to the fleet JSON. The
-public key is bundled into the first-boot script and imported into the client's
-RPM trust store. [SUSE RPM packaging and metadata](https://documentation.suse.com/sbp/systems-management/html/SBP-RPM-Packaging/index.html)
-
-On first boot, Combustion imports the configured keys, refreshes the selected
-repositories, and installs the packages in the MicroOS transaction. Zypper
-resolves package names and dependencies using the client's enabled repositories.
-An invalid signature, failed custom repository refresh, or failed package install
-stops provisioning. The custom repositories stay enabled for future OS updates.
-[Combustion](https://github.com/openSUSE/combustion) [Zypper reference](https://manpages.opensuse.org/Tumbleweed/zypper/zypper.8.en.html)
-
-Publishing a revised bundle changes future installs. On an existing client,
-manage its repositories directly and install packages with
-`transactional-update pkg install`. Package configuration and service enablement
-follow the RPM's defaults and the client's systemd configuration.
+See [the add-on guide](pxe_fleet/DOCS.md) for configuration, persistence, updates,
+rollback and operational limits. See [CONTRIBUTING.md](CONTRIBUTING.md) for tests
+and the opt-in real-image and NFS/TFTP integration checks.

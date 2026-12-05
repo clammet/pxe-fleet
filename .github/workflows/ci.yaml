@@ -1,4 +1,4 @@
-name: Validate MicroOS PXE provisioning
+name: Validate add-on
 on: [push, pull_request]
 permissions:
   contents: read
@@ -10,5 +10,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - run: python -m unittest discover -s tests -v
-      - run: shellcheck scripts/publish-home-stack.sh
+      - run: sudo apt-get update && sudo apt-get install -y dosfstools mtools u-boot-tools e2fsprogs
+      - run: python -m pip install PyYAML
+      - run: PYTHONPATH=pxe_fleet python -m unittest discover -s tests -v
+      - run: PYTHONPATH=pxe_fleet python -m fleet.server --config examples/fleet.yaml --validate
+      - run: shellcheck pxe_fleet/assets/fleet-hook pxe_fleet/assets/fleet-nfsmount pxe_fleet/assets/fleet-nfs pxe_fleet/assets/fleet-ram-root boot-media/*.sh boot-media/scripts/*.sh pxe_fleet/bootloader/build-tools.sh
+      - run: docker build -t pxe-fleet:ci pxe_fleet

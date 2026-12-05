@@ -1,0 +1,21 @@
+#!/bin/sh
+set -e
+case "${1:-}" in prereqs) exit 0;; esac
+# shellcheck disable=SC1091
+. /usr/share/initramfs-tools/hook-functions
+# Drivers differ between v8 and 2712 kernels and some are built in. A missing
+# optional module must not fail the whole hook.
+for module in nfs nfsv4 bcmgenet macb lan78xx smsc95xx usbnet dwc2 dwc_otg xhci_pci xhci_plat_hcd; do
+    manual_add_modules "$module" || true
+done
+copy_exec /sbin/mount.nfs /sbin/mount.nfs
+# GNU cp preserves links, ownership, modes and xattrs when copying the complete
+# OS into RAM. Keep it separate from BusyBox's smaller cp implementation.
+copy_exec /bin/cp /bin/fleet-copy
+cp /usr/local/lib/fleet-ram-root "${DESTDIR}/bin/fleet-ram-root"
+chmod 755 "${DESTDIR}/bin/fleet-ram-root"
+# initramfs-tools' NFS script invokes klibc nfsmount, which only implements
+# NFSv2/v3. Use nfs-utils for NFSv4 and keep waiting for a late controller.
+rm -f "${DESTDIR}/bin/nfsmount"
+cp /usr/local/lib/fleet-nfsmount "${DESTDIR}/bin/nfsmount"
+chmod 755 "${DESTDIR}/bin/nfsmount"

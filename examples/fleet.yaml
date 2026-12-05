@@ -1,0 +1,55 @@
+# Copy into the add-on configuration directory as fleet.yaml.
+# Replace these documentation addresses with your reserved LAN addresses.
+server_ip: 192.0.2.10
+dns: [192.0.2.1]
+os_check_hours: 24
+app_update_minutes: 60
+boot_timeout_seconds: 900
+min_free_gib: 8
+ssh_authorized_keys: []
+
+clients:
+  - serial: "1234abcd"
+    ip: 192.0.2.21
+    hostname: pi-worker
+    # pi1/pi2 select 32-bit OS; pi3/pi4/pi5 select 64-bit OS.
+    # A Pi 3B+ uses pi3 here and pi3plus in the SD card builder.
+    model: pi4
+    # Format-v2 SD cards automatically update firmware/U-Boot through A/B slots.
+    # Native clients never write an inserted SD card.
+    sd_updates: true
+    # Creation-time choice: nfs (persistent) or ram (entire OS, appdata and Podman
+    # in RAM; no NFS mounts after boot; all runtime data lost on reboot).
+    # Later mode changes are ignored. Existing clients stay in their original mode.
+    os_storage: nfs
+    # RAM-mode capacity limits only; leave enough memory for applications.
+    # ram_root_size: "50%"
+    # ram_data_size: "10%"
+    # ram_container_size: "25%"
+    # NFS mode only: sparse ext4 disk for Podman; created once, retained across OS upgrades.
+    container_storage_gib: 8
+    # For the first SD boot, also pass peripheral options when making the card.
+    boot_options:
+      - dtparam=i2c_arm=on
+    apt:
+      # Stock OS repositories are already configured. Add third-party sources
+      # using the separate apt-source.yaml example.
+      packages: [mosquitto]
+      services: [mosquitto.service]
+      users:
+        - name: mosquitto
+          uid: 2100
+          gid: 2100
+      persistent:
+        - source: mosquitto
+          target: /var/lib/mosquitto
+          uid: 2100
+          gid: 2100
+    containers:
+      - name: web
+        image: docker.io/library/nginx:stable-alpine
+        ports: ["8080:80"]
+        environment: {}
+        # Volumes are opt-in. Here nginx uses its image's default website.
+        # Every configured volume source is relative to this Pi's appdata.
+        volumes: []
