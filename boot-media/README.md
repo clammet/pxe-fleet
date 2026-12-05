@@ -2,12 +2,12 @@
 
 The card contains Raspberry Pi firmware, U-Boot and a small retry script. It
 contains **no deployed OS, application or app data**. On each boot it fetches a
-complete kernel/initramfs generation from the add-on, verifies file sizes and
+complete kernel/initramfs generation from the PXE server, verifies file sizes and
 SHA256 hashes, and starts the selected OS storage mode: persistent NFS or a
 complete RAM copy. `/appdata` uses a separate mount in the same storage mode.
 
-If HA is still starting, DHCP fails, or a download is interrupted, the loader
-retries indefinitely. If TFTP becomes ready before NFS does, the initramfs keeps
+If the PXE server is still starting, DHCP fails, or a download is interrupted,
+the loader retries indefinitely. If TFTP becomes ready before NFS does, the initramfs keeps
 retrying the NFS mount. RAM mode disconnects that mount after copying the OS;
 its OS, appdata and containers then run without NFS. Normal boots do not write SD. When the firmware, device
 trees, U-Boot or retry script changes, the agent automatically stages a new boot
@@ -20,7 +20,7 @@ setting is needed in `fleet.yaml`.
 
 ## Boards
 
-| Hardware | SD builder model | Add-on `model` | Deployed OS |
+| Hardware | SD builder model | Fleet `model` | Deployed OS |
 | --- | --- | --- | --- |
 | Pi 1 Model B / B+ (onboard Ethernet) | `pi1` | `pi1` | 32-bit ARMv6 |
 | Pi 2 Model B (including later revisions) | `pi2` | `pi2` | 32-bit ARMv7 |
@@ -54,13 +54,13 @@ SD card. Run from the repository root:
 # Compile once for your board, or use "all" for all five variants.
 ./boot-media/build.sh pi4
 
-# Replace these example values with your Pi's serial and HA server address.
+# Replace these example values with your Pi's serial and PXE server address.
 ./boot-media/prepare.sh --model pi4 --serial 1234abcd --server 192.168.1.10
 ```
 
 Read the serial on the Pi with `awk '/Serial/ {print $3}' /proc/cpuinfo`.
 The full 16-digit serial or its last eight hexadecimal digits are accepted,
-matching the add-on's normalization. Each card is bound to that serial; moving
+matching the controller's normalization. Each card is bound to that serial; moving
 it to another board produces a diagnostic and retries instead of booting another
 client's filesystem.
 
@@ -86,14 +86,14 @@ directory; move it aside when deliberately preparing a replacement.
 Keep the Ethernet DHCP reservation from `fleet.yaml`. SD boot uses normal DHCP
 for the client address and the embedded `--server` value for TFTP; it does not
 need DHCP boot-server options or a PXE ProxyDHCP server. Native boot still needs
-the DHCP/bootloader setup described in the add-on guide. On Pi 4, ensure EEPROM
+the [DHCP/bootloader setup](../README.md#deploy-on-home-stack-microos). On Pi 4, ensure EEPROM
 boot order tries SD so that the inserted card is used.
 
 ## Automatic boot-module updates
 
 A new kernel or OS does **not by itself** trigger an SD write: the kernel and
-initramfs are downloaded on every boot. For every OS generation the add-on also
-builds a firmware slot using that OS's firmware/device trees, the add-on's pinned
+initramfs are downloaded on every boot. For every OS generation the controller also
+builds a firmware slot using that OS's firmware/device trees, the controller's pinned
 U-Boot binary and the current retry script. It compares a revision derived from
 the boot files' contents, excluding OS generation IDs and timestamps. Unchanged
 boot files cause no card writes, including after application-only updates.
@@ -124,7 +124,7 @@ has its own `boot_timeout_seconds` deadline; it does not depend on an OS rollout
 being in progress. Failed trials are quarantined to avoid repeated writes and
 reboot loops. The existing `python3 -m fleet.ctl retry SERIAL` command clears that quarantine
 as well as a failed OS generation. A new boot payload revision can be tried
-automatically. See the add-on guide for the complete command.
+automatically. See the [operator commands](../pxe_fleet/DOCS.md#status-and-manual-controls).
 
 The firmware clears the one-shot flag before trying the new slot, so a subsequent
 reset selects the previous slot. Kernel panic and systemd watchdog policies cover
@@ -147,10 +147,9 @@ leaves firmware compatibility management to you. The server address should stay
 reserved/static; changing it still requires rebuilding the recovery card because
 that address is needed before the client can contact the controller.
 
-U-Boot is compiled into each add-on image from a pinned, checksum-verified source
-archive. U-Boot updates arrive through an add-on release that changes that pin;
-the updater does not follow arbitrary upstream development builds. Firmware and
-device tree updates follow the verified Raspberry Pi OS image and its signed APT
+U-Boot is compiled into each controller image from a pinned, checksum-verified
+source archive. Updating the pin and rebuilding the controller image delivers a
+new U-Boot version. Firmware and device tree updates follow the verified Raspberry Pi OS image and its signed APT
 updates. Initial cards use a pinned firmware commit, overridable with
 `--firmware-revision FULL_40_DIGIT_COMMIT`. Record the generated metadata alongside
 images you distribute. Concurrent builds/preparations sharing `out` and `.cache`
@@ -184,7 +183,7 @@ artifact metadata. Artifacts are retained for 14 days and are not published as
 container images or GitHub releases.
 
 HDMI and 115200-baud UART show retries. Check the Pi serial, DHCP reservation,
-Ethernet link, and HA's TFTP UDP 69/NFS TCP 2049 availability. The add-on must
+Ethernet link, and the server's TFTP UDP 69 and NFS TCP 2049 availability. The controller must
 have completed a generation before `<serial>/boot.env` is available. A model
 mismatch or hash mismatch is rejected and retried. To return to native boot on
 a capable board, remove the SD card and configure its normal Ethernet boot path.
@@ -192,4 +191,4 @@ a capable board, remove the SD card and configure its normal Ethernet boot path.
 RAM clients store the SD transaction journal on the controller using signed HTTP,
 rather than volatile appdata. The controller must be reachable to stage/confirm an
 SD update, but running applications do not depend on NFS or this journal service.
-The creation-time storage choice is documented in the [add-on guide](../pxe_fleet/DOCS.md#client-storage-mode).
+See [client storage mode](../pxe_fleet/DOCS.md#client-storage-mode) for the settings.

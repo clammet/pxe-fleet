@@ -1,9 +1,9 @@
-# Home Assistant Raspberry Pi PXE Fleet
+# Raspberry Pi PXE Fleet
 
-A Home Assistant add-on for Raspberry Pi network boot: 32-bit Pi 1/2 and
+A containerized controller for Raspberry Pi network boot: 32-bit Pi 1/2 and
 64-bit Pi 3/4/5. An optional [SD retry loader](boot-media/README.md) supports
 Pi 1, 2, 3B, 3B+ and 4 when the server may start later than the clients. Its firmware
-and loader update through A/B slots only when their contents change. The add-on serves
+and loader update through A/B slots only when their contents change. The controller serves
 versioned Raspberry Pi OS Lite roots over NFSv4 and boot files over TFTP, and runs
 applications from signed APT repositories, OCI images using Podman, or both.
 
@@ -21,7 +21,7 @@ NFS mode. There is no storage migration or RAM-to-NFS writeback. RAM mode needs
 space for the complete prepared OS, containers, application data and processes;
 use NFS mode on boards without sufficient memory.
 
-The add-on installs OS updates and initial APT applications on its own local disk,
+The controller installs OS updates and initial APT applications on its own local disk,
 using QEMU when necessary. It publishes a new generation and reboots the Pi after
 the build succeeds; it never runs host-side APT against a root used by a client.
 Neither mode needs local client storage. See the [storage settings](pxe_fleet/DOCS.md#client-storage-mode)
@@ -29,7 +29,7 @@ for RAM limits and update behavior.
 
 ```mermaid
 flowchart LR
-    Upstream[Upstream image checksum] --> Cache[Prepared OS cache on add-on disk]
+    Upstream[Upstream image checksum] --> Cache[Prepared OS cache on host SSD]
     Apt[OS APT repositories] --> Cache
     Cache --> Build[Private host-side build with QEMU as needed]
     Build --> Boot[Matching immutable TFTP payload]
@@ -40,7 +40,7 @@ flowchart LR
     Pi --> RAM[RAM mode: copy OS, disconnect NFS, volatile data and Podman]
 ```
 
-Every day by default, the add-on checks the official Lite image checksum and APT
+Every day by default, the controller checks the official Lite image checksum and APT
 repositories for each configured architecture. A fresh image download/extraction
 and base build happens only on first use or a changed upstream SHA256. The verified
 hash and updated base are retained. With an unchanged hash, APT checks the prepared
@@ -52,31 +52,68 @@ A same-release image refresh with a new hash can therefore trigger a clean build
 new major Raspberry Pi OS releases also do. APT applications and mutable container
 tags update hourly on clients, using their selected storage mode.
 
-**Experimental:** the automated checks exercise Linux image construction and
-network filesystems. Physical Pi boot and Home Assistant OS integration still
-need hardware validation. There is no migration layer for the previous Docker
-fleet add-on.
+## Deploy on Home Stack (MicroOS)
 
-## Install
+Run the controller as a rootful Podman Quadlet alongside the apps managed by
+Home Stack. The [Quadlet](deploy/pxe-fleet.container) starts at boot after the
+network comes online, restarts on failure, loads the host's loop and NFS server
+modules, and gives the controller persistent space under `/var/lib/pxe-fleet`.
+Host networking preserves the client IPs used for export and control access.
+The privileged container handles NFS, loop mounts and chroot builds. It registers
+QEMU binfmt interpreters only for clients that need cross-architecture builds.
+Use an ARM64 or x86-64 Linux host with kernel NFS server support. [Podman Quadlet documentation](https://docs.podman.io/en/stable/markdown/podman-systemd.unit.5.html)
 
-1. Add this repository to Home Assistant's add-on/app store repositories and
-   install **Raspberry Pi PXE Fleet** on an ARM64 or x86-64 host.
-2. Disable Protection mode. NFS, loop mounts and offline builds need elevated
-   access. The add-on registers QEMU binfmt interpreters when cross-building
-   client OS images.
-3. Copy [examples/fleet.yaml](examples/fleet.yaml) into the add-on's public
-   configuration directory as `fleet.yaml`. Set real server/client addresses,
-   your LAN DNS server and each Pi's serial number. Leave the add-on's
-   `config_file` option set to `fleet.yaml`.
-4. Choose native Ethernet boot or prepare the optional
-   [SD retry card](boot-media/README.md). Configure DHCP reservations for each Pi.
-   For native boot, point your DHCP/ProxyDHCP service at the Home Assistant host
-   for TFTP and enable network boot in the Pi's bootloader. SD boot only needs the
-   reservation and the server address embedded in its card. DHCP is provided by
-   your network, not this add-on.
-5. Start the add-on, wait for a boot target to be published in its log, then boot
-   the Pis. Restart the add-on after editing `fleet.yaml`.
+On the MicroOS host, from the PXE Fleet checkout, build the image and install the
+unit and a private copy of the example configuration. Set `server_ip` to the
+host's fixed LAN IPv4 address and enter your real client IPs, serials, and DNS.
 
-See [the add-on guide](pxe_fleet/DOCS.md) for configuration, persistence, updates,
-rollback and operational limits. See [CONTRIBUTING.md](CONTRIBUTING.md) for tests
-and the opt-in real-image and NFS/TFTP integration checks.
+```sh
+sudo podman build -t localhost/pxe-fleet:local pxe_fleet
+sudo install -Dm644 deploy/pxe-fleet.container /etc/containers/systemd/pxe-fleet.container
+sudo install -Dm600 examples/fleet.yaml /etc/pxe-fleet/fleet.yaml
+sudoedit /etc/pxe-fleet/fleet.yaml
+sudo cat /etc/pxe-fleet/fleet.yaml | sudo podman run --rm -i --pull=never \
+  localhost/pxe-fleet:local python3 -m fleet.server --config /dev/stdin --validate
+```
+
+Allow TFTP (UDP 69 and its negotiated transfers), NFSv4.1 (TCP 2049), and the
+configured control port (TCP 8099 by default) on the clients' LAN. If firewalld
+is active, select the zone for that LAN from `firewall-cmd --get-active-zones`.
+For example, for a zone named `home` and the default control port:
+
+```sh
+sudo firewall-cmd --permanent --zone=home --add-service=tftp --add-port=2049/tcp --add-port=8099/tcp
+sudo firewall-cmd --reload
+```
+
+Load and start the service:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl start pxe-fleet.service
+sudo podman logs -f pxe-fleet
+```
+
+Reserve each Pi's IP in your router or DHCP server. For native Ethernet boot,
+configure your DHCP/ProxyDHCP service to direct the Pis to this TFTP server and
+enable network boot in their bootloaders. An optional [SD retry card](boot-media/README.md)
+uses the server IP embedded on the card and only needs the DHCP reservation.
+Wait for a `Boot target` in the controller log before booting the first Pi.
+
+Keep the prepared bases and generations on the same Btrfs SSD filesystem so
+staging can share unchanged file extents. Allow about 20 GB of build/cache
+headroom per architecture, plus client storage and room for other Home Stack
+apps. Set Home Stack's `image_size_mib` accordingly before building the appliance.
+Keep the same state mount across controller upgrades to preserve the files that
+NFS exports. Back up fleet configuration and the durable state under `/var`
+separately from MicroOS system snapshots. [MicroOS architecture](https://get.opensuse.org/microos/)
+
+Rebuild or load a new controller image and run `sudo systemctl restart pxe-fleet.service`
+in a maintenance window. Client OS and application update schedules continue to
+run independently of controller image updates. Restart the service to apply edits to
+`fleet.yaml`.
+
+See the [operations guide](pxe_fleet/DOCS.md) for configuration, persistence,
+updates and rollback. See [the developer guide](CONTRIBUTING.md) for tests and
+real-image and NFS/TFTP integration checks. Commission physical Pi boot and
+MicroOS host restarts on the target hardware before relying on the deployment.

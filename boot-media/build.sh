@@ -7,8 +7,8 @@ case "${1:-all}" in
   *) echo "Usage: $0 [all|pi1|pi2|pi3|pi3plus|pi4]" >&2; exit 2 ;;
 esac
 mkdir -p .cache out
-docker build -t ha-pxe-fleet-sd-builder:local .
+docker build -t pxe-fleet-sd-builder:local .
 docker run --rm --user "$(id -u):$(id -g)" -e JOBS="${JOBS:-4}" \
   --mount "type=bind,src=$PWD,dst=/work" \
   --mount "type=bind,src=$PWD/../pxe_fleet/bootloader,dst=/source,readonly" \
-  ha-pxe-fleet-sd-builder:local bash scripts/build-tools.sh "$model"
+  pxe-fleet-sd-builder:local bash scripts/build-tools.sh "$model"

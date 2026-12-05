@@ -2,11 +2,11 @@
 
 ## Supported systems and setup
 
-The add-on runs on ARM64 or x86-64 Linux Home Assistant hosts and provisions
+The container runs on ARM64 or x86-64 Linux hosts and provisions
 Pi 1/2 clients with 32-bit Raspberry Pi OS and Pi 3/4/5 with 64-bit OS, using
 wired Ethernet. `pi3` covers 3B/3B+. Optional
 [SD retry cards](../boot-media/README.md) support Pi 1B/B+, Pi 2B, Pi 3B/3B+
-and Pi 4B and wait for HA to become available without routine card writes.
+and Pi 4B and wait for the PXE server to become available without routine card writes.
 Format-v2 cards automatically update firmware/U-Boot in an inactive slot, verify
 it, and use a one-shot trial boot before committing after health confirmation.
 Earlier single-partition cards need a one-time reflash; they are never repartitioned
@@ -15,7 +15,7 @@ automatically. Set `sd_updates: false` on a client to disable card updates.
 Native Ethernet boot remains available on capable boards: Pi 3B needs network
 boot enabled in its OTP configuration; Pi 4/5 require an EEPROM boot order that
 includes network boot. Pi 1 and early Pi 2 cannot boot directly from Ethernet.
-For SD boot, configure a DHCP reservation and embed the HA server address in the
+For SD boot, configure a DHCP reservation and embed the server address in the
 card; no DHCP PXE options are needed. Pi 3B+ uses `pi3plus` in the card builder
 and `pi3` in `fleet.yaml`. Pi 5 currently supports only the native route.
 
@@ -25,11 +25,15 @@ loads them before U-Boot. Subsequent automatic slot updates apply the client
 `boot_options` using overlays from the target OS. Keep first-boot card options
 and fleet configuration aligned. SD boot requires the reserved `gpu_mem=32` layout.
 
-The public add-on configuration directory is exposed as `/config` inside the
-add-on and usually as `addon_configs/<repository-id>_pxe_fleet` through Home
-Assistant's file tools. Put `fleet.yaml` there. The only Supervisor option is
-`config_file`, a filename relative to that directory. A complete example is in
-[`examples/fleet.yaml`](../examples/fleet.yaml).
+The container reads `/config/fleet.yaml` by default. The
+[MicroOS Quadlet](../deploy/pxe-fleet.container) mounts that file read-only and
+keeps durable controller state in `/var/lib/pxe-fleet` on the host. See the
+[deployment instructions](../README.md#deploy-on-home-stack-microos) and
+[example fleet configuration](../examples/fleet.yaml). Other Linux container
+runtimes need the same host networking, privileges, and configuration and state
+mounts. `fleet.server --config <path>` selects a different configuration file.
+Both `fleet.server` and `fleet.ctl` accept `--storage <path>` to select a different
+absolute persistent state directory inside the container.
 
 Configure DHCP reservations matching each client's `ip`, and use the last eight
 hex digits of its hardware serial. Full 16-digit serials are accepted and
@@ -40,7 +44,7 @@ already booted NFS-mode clients still depend on their original NFS server addres
 
 Allow UDP 69 and TFTP's negotiated UDP transfers, TCP 2049 for NFSv4.1, and the
 configured control TCP port (8099 by default). Do not run another NFS/TFTP server
-on the same Home Assistant host. Use a trusted LAN or provisioning VLAN: TFTP
+on the same host. Use a trusted LAN or provisioning VLAN. TFTP
 and NFS AUTH_SYS are not encrypted or authenticated against hostile LAN clients.
 Signed control replies prevent unauthenticated reboot commands, but this is
 not a secure-boot system. Root exports are restricted to each reserved address.
@@ -49,7 +53,7 @@ not a secure-boot system. Root exports are restricted to each reserved address.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `server_ip` | Required | HA host's fixed IPv4 LAN address |
+| `server_ip` | Required | PXE host's fixed IPv4 LAN address |
 | `dns` | Server address | DNS resolver addresses; normally your router |
 | `os_check_hours` | 24 | Rebuild/check interval for OS updates |
 | `app_update_minutes` | 60 | Client APT/Podman update interval |
@@ -62,7 +66,7 @@ not a secure-boot system. Root exports are restricted to each reserved address.
 
 ## Client storage mode
 
-Set `os_storage` under each client **before the add-on first registers it**.
+Set `os_storage` under each client **before the controller first registers it**.
 Registration stores the choice in the controller's durable state. Later changes
 are ignored with a warning; they do not migrate data, rebuild a root or reboot a
 client solely because the requested mode changed. Existing clients without the
@@ -120,7 +124,7 @@ and actual workload before choosing RAM mode.
 Small runtime files and the bounded 32 MiB volatile journal use RAM in both modes.
 On the host, allow a prepared base, a private update copy, downloaded images and
 retained per-client roots (roughly 20 GB of build/cache headroom per architecture,
-plus NFS client storage). Backing files live under the add-on's `/data/fleet`.
+plus NFS client storage). Backing files live in the container's `/data/fleet` mount.
 
 The old global `overlay_size` and `podman_size` options remain unsupported. This
 RAM mode is a complete RAM root, not the former read-only NFS plus RAM overlay.
@@ -154,7 +158,7 @@ Application logs should use the bounded journal unless durable logging is needed
 Configuration under `/etc` survives ordinary reboots only in NFS mode and is replaced with a new generation;
 package it or have the application read it from its persistent directory.
 
-The add-on installs configured APT applications on local host storage while
+The controller installs configured APT applications on local host storage while
 building a private OS generation, using QEMU for cross-architecture scripts.
 Package-provided initial data is seeded into appdata only on first creation.
 Existing appdata is never reseeded. The Pi starts these preinstalled versions
@@ -185,9 +189,9 @@ are `environment` (string values), `command` (argument list), `ports`, `devices`
 `read_only` boolean. Use a mutable tag for automatic image updates; a digest
 deliberately pins the image.
 
-The add-on generates rootful Podman Quadlets. In **NFS mode**, each client with containers gets
+The controller generates rootful Podman Quadlets for the clients. In **NFS mode**, each client with containers gets
 one sparse ext4 disk-image file at `/appdata/.fleet/podman.ext4`, created and
-formatted once on the add-on host. The Pi mounts that file through NFS with a
+formatted once on the PXE host. The Pi mounts that file through NFS with a
 loop device at `/var/lib/containers`. Podman's OverlayFS storage therefore sees
 ext4, including the extended attributes it requires; all backing bytes still
 travel over NFS. There is no client USB/SSD, RAM image store, or NBD/iSCSI service.
@@ -293,22 +297,24 @@ In NFS mode, OS rollback does not roll back appdata or APT/container registry
 versions. In RAM mode, rollback reboots and loses all runtime appdata.
 Database migrations can make old applications incompatible with newer data.
 Back up application data using application-consistent backups, and coordinate
-schema compatibility with application updates. HA backups of the add-on include
-its large image cache and generations as well as data; plan backup capacity.
+schema compatibility with application updates. A full backup includes fleet
+configuration, client identity, generated roots, boot files and appdata. Take it
+during a coordinated maintenance window with NFS clients quiesced. The host OS
+snapshot does not capture the persistent state under `/var`.
 
 ## Status and manual controls
 
-The add-on log reports builds, activation, confirmation and rollback. On a Pi,
+The controller log reports builds, activation, confirmation and rollback. On a Pi,
 inspect `journalctl -u fleet-agent -u fleet-prepare` and
 `systemctl status fleet-<container-name>.service`.
 
-From a shell inside the add-on container:
+On the MicroOS host, run:
 
 ```sh
-python3 -m fleet.ctl status
-python3 -m fleet.ctl check
-python3 -m fleet.ctl retry 1234abcd
-python3 -m fleet.ctl rollback 1234abcd
+sudo podman exec pxe-fleet python3 -m fleet.ctl status
+sudo podman exec pxe-fleet python3 -m fleet.ctl check
+sudo podman exec pxe-fleet python3 -m fleet.ctl retry 1234abcd
+sudo podman exec pxe-fleet python3 -m fleet.ctl rollback 1234abcd
 ```
 
 `check` schedules an immediate OS build/check. `retry` also clears quarantined
@@ -320,10 +326,14 @@ In NFS mode, rebooting retains OS changes, installed application updates and
 Podman images; OS replacement retains appdata, the container disk and SSH identity.
 In RAM mode, every reboot loses all of those runtime changes and application data.
 
-Restart the add-on to load edited configuration. Do not rename/delete exported
+Restart `pxe-fleet.service` to load edited configuration. Do not rename/delete exported
 root directories, run host-side APT against a live root, or move storage behind
 an NFS client. Normal client-side writes to an NFS-mode client's own root are expected. RAM-mode
 roots are read-only exports and are copied into client memory at boot.
+
+The kernel NFS server is shared with the host and can retain exports across a
+controller restart. Quiesce NFS clients before host reboots or decommissioning the
+service. A reboot with the Quadlet removed clears the host's remaining PXE exports.
 
 ## Design references
 

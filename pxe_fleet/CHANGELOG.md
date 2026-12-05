@@ -1,3 +1,9 @@
+## Unreleased
+
+- Run PXE Fleet as a standalone container with a fleet YAML file.
+- Add a systemd Podman Quadlet for MicroOS with persistent host storage.
+- Keep controller CLI and server changes out of the client OS build fingerprint.
+
 ## 0.5.0
 
 - Add per-client `os_storage: nfs|ram`, fixed at first registration. Ignore and
@@ -20,7 +26,7 @@
 ## 0.3.0
 
 - SD format v2: immutable recovery files plus two firmware slots and one-shot trial boots.
-- Automatically update firmware/device trees from the staged OS and U-Boot/scripts from the add-on.
+- Automatically update firmware/device trees from the staged OS and U-Boot/scripts from the controller image.
 - Verify downloads and read-back before reboot; commit after health confirmation, quarantine failed trials.
 - Write only changed SD payloads; native clients never inspect or write SD cards.
 - Earlier single-partition cards require a one-time reflash; no automatic repartitioning.

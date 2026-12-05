@@ -1,1 +1,1 @@
-"""Home Assistant network boot fleet controller."""
+"""Raspberry Pi network boot fleet controller."""

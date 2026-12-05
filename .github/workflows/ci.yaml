@@ -1,4 +1,4 @@
-name: Validate add-on
+name: Validate PXE Fleet
 on: [push, pull_request]
 permissions:
   contents: read
@@ -16,3 +16,8 @@ jobs:
       - run: PYTHONPATH=pxe_fleet python -m fleet.server --config examples/fleet.yaml --validate
       - run: shellcheck pxe_fleet/assets/fleet-hook pxe_fleet/assets/fleet-nfsmount pxe_fleet/assets/fleet-nfs pxe_fleet/assets/fleet-ram-root boot-media/*.sh boot-media/scripts/*.sh pxe_fleet/bootloader/build-tools.sh
       - run: docker build -t pxe-fleet:ci pxe_fleet
+      - name: Validate the mounted container configuration
+        run: >-
+          docker run --rm
+          --mount "type=bind,src=${PWD}/examples/fleet.yaml,dst=/config/fleet.yaml,readonly"
+          pxe-fleet:ci python3 -m fleet.server --config /config/fleet.yaml --validate

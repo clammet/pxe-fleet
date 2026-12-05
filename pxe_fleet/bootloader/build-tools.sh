@@ -10,7 +10,8 @@ mkdir -p .cache out/bin
 archive=.cache/u-boot-2026.07.tar.bz2
 if [[ ! -f $archive ]]; then
   curl -fL --retry 3 --connect-timeout 20 --max-time 600 \
-    https://ftp.denx.de/pub/u-boot/u-boot-2026.07.tar.bz2 -o "$archive.partial"
+    https://git.u-boot-project.org/u-boot/u-boot/-/releases/v2026.07/downloads/u-boot-2026.07.tar.bz2 \
+    -o "$archive.partial"
   mv "$archive.partial" "$archive"
 fi
 echo "78e8bfc382fe388f9b55aa1daf8c563522a037779b5d4c349d1415e381f1243e  $archive" | sha256sum --check

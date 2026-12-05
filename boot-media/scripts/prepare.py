@@ -84,7 +84,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", choices=DTBS, required=True)
     parser.add_argument("--serial", required=True, help="Pi serial, matching fleet.yaml")
-    parser.add_argument("--server", required=True, help="Home Assistant's reserved IPv4 address")
+    parser.add_argument("--server", required=True, help="PXE Fleet server's fixed LAN IPv4 address")
     parser.add_argument("--firmware-revision", default=FIRMWARE_REVISION)
     parser.add_argument("--boot-option", action="append", default=[])
     args = parser.parse_args()
@@ -113,7 +113,8 @@ def main():
         (work / "boot.cmd").write_text(boot_script(args.model, serial, server))
         (work / "metadata.json").write_text(json.dumps({**metadata, **identity,
             "server": server, "firmware_revision": args.firmware_revision, "uboot_version": UBOOT_VERSION,
-            "uboot_source": f"https://ftp.denx.de/pub/u-boot/u-boot-{UBOOT_VERSION}.tar.bz2",
+            "uboot_source": ("https://git.u-boot-project.org/u-boot/u-boot/-/releases/"
+                             f"v{UBOOT_VERSION}/downloads/u-boot-{UBOOT_VERSION}.tar.bz2"),
             "boot_options": args.boot_option}, indent=2) + "\n")
         make_image(files, identity, work / "boot.img")
         work.rename(destination)

@@ -6,8 +6,25 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from fleet.build import Builder
+from fleet.build import Builder, source_revision
 from fleet.util import digest
+
+
+class BuilderRevisionTests(unittest.TestCase):
+    def test_server_and_operator_edits_keep_client_build_revision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / "fleet"
+            package.mkdir()
+            for name in ("build.py", "server.py", "ctl.py", "client.py"):
+                (package / name).write_text("initial")
+            with (patch("fleet.build.__file__", str(package / "build.py")),
+                  patch("fleet.build.ASSETS", Path(tmp) / "assets")):
+                initial = source_revision()
+                (package / "server.py").write_text("updated server")
+                (package / "ctl.py").write_text("updated controls")
+                self.assertEqual(source_revision(), initial)
+                (package / "client.py").write_text("updated client")
+                self.assertNotEqual(source_revision(), initial)
 
 
 class BaseCacheTests(unittest.TestCase):

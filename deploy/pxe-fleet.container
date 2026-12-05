@@ -1,0 +1,25 @@
+[Unit]
+Description=Raspberry Pi PXE Fleet
+
+[Container]
+Image=localhost/pxe-fleet:local
+ContainerName=pxe-fleet
+Network=host
+UserNS=host
+PodmanArgs=--privileged --pull=never
+Volume=%E/pxe-fleet/fleet.yaml:/config/fleet.yaml:ro
+Volume=%S/pxe-fleet:/data/fleet
+LogDriver=k8s-file
+LogOpt=max-size=10mb
+StopTimeout=25
+
+[Service]
+StateDirectory=pxe-fleet
+StateDirectoryMode=0700
+ExecStartPre=modprobe -a loop nfsd
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=45s
+
+[Install]
+WantedBy=multi-user.target

@@ -1,4 +1,4 @@
-"""HA add-on entry point and signed client control endpoint."""
+"""Standalone PXE fleet controller and signed client control endpoint."""
 import argparse
 import fcntl
 import hashlib
@@ -242,7 +242,7 @@ class Services:
 
     def close(self):
         # Do not unexport running roots on a routine controller restart. Kernel
-        # NFS can continue to serve them while this add-on starts back up.
+        # NFS can continue to serve them while the controller starts back up.
         for process in reversed(self.processes):
             process.terminate()
         for process in self.processes:
@@ -323,17 +323,14 @@ def requests(store):
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     parser = argparse.ArgumentParser()
-    parser.add_argument("--config", type=Path)
+    parser.add_argument("--config", type=Path, required=True, help="Fleet configuration YAML")
     parser.add_argument("--storage", type=Path, default=Path("/data/fleet"))
     parser.add_argument("--validate", action="store_true")
     args = parser.parse_args()
-    config_path = args.config
-    if not config_path:
-        name = json.loads(Path("/data/options.json").read_text())["config_file"]
-        if not re.fullmatch(r"[a-zA-Z0-9_-]+\.yaml", name):
-            raise ValueError("Invalid configuration filename")
-        config_path = Path("/config") / name
-    cfg = validate(yaml.safe_load(config_path.read_text()))
+    try:
+        cfg = validate(yaml.safe_load(args.config.read_text()))
+    except (OSError, ValueError, yaml.YAMLError) as error:
+        parser.error(f"{args.config}: {error}")
     if args.validate:
         print("Configuration is valid")
         return

@@ -81,7 +81,10 @@ def chroot(root, *args, output=False):
 
 
 def source_revision():
-    sources = [*ASSETS.glob("*"), *Path(__file__).parent.glob("*.py"),
+    # Controller entry-point and CLI changes don't alter the constructed OS.
+    fleet_sources = [path for path in Path(__file__).parent.glob("*.py")
+                     if path.name not in {"__init__.py", "server.py", "ctl.py"}]
+    sources = [*ASSETS.glob("*"), *fleet_sources,
                *(ASSETS.parent / "bootloader").glob("*.cmd"), *(ASSETS.parent / "bootloaders").glob("*/u-boot.bin")]
     return digest({str(p.relative_to(ASSETS.parent)): images.file_hash(p) for p in sorted(sources) if p.is_file()})
 

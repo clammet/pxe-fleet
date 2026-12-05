@@ -1,13 +1,13 @@
 # Development
 
-Use Python 3.11 or newer. Run the portable tests and configuration validation:
+Use Linux with Python 3.11 or newer. Run the tests and configuration validation:
 
 ```sh
 python3 -m pip install PyYAML
 PYTHONPATH=pxe_fleet python3 -m unittest discover -s tests -v
 PYTHONPATH=pxe_fleet python3 -m fleet.server --config examples/fleet.yaml --validate
 shellcheck pxe_fleet/assets/fleet-hook pxe_fleet/assets/fleet-nfsmount pxe_fleet/assets/fleet-nfs pxe_fleet/assets/fleet-ram-root boot-media/*.sh boot-media/scripts/*.sh pxe_fleet/bootloader/build-tools.sh
-docker build -t ha-pxe-fleet:test pxe_fleet
+docker build -t pxe-fleet:test pxe_fleet
 ```
 
 The integration checks use real Linux mounts. Run them in disposable containers,
@@ -20,24 +20,24 @@ it registers a QEMU binfmt interpreter so ARM64 package scripts can execute.
 docker run --rm --privileged \
   --mount type=volume,src=pxe-fleet-validation,dst=/data \
   --mount "type=bind,src=$(pwd),dst=/workspace,readonly" \
-  ha-pxe-fleet:test python3 /workspace/scripts/integration_build.py
+  pxe-fleet:test python3 /workspace/scripts/integration_build.py
 
 # The network test additionally runs native Podman containers from a minimal
 # local image. These dependencies are for the disposable test image only.
-docker build -t ha-pxe-fleet:network-test -f - . <<'EOF'
-FROM ha-pxe-fleet:test
+docker build -t pxe-fleet:network-test -f - . <<'EOF'
+FROM pxe-fleet:test
 RUN apt-get update && apt-get install -y --no-install-recommends podman busybox-static
 EOF
 
 docker run --rm --privileged \
   --mount type=volume,src=pxe-fleet-network-test,dst=/data \
   --mount "type=bind,src=$(pwd),dst=/workspace,readonly" \
-  ha-pxe-fleet:network-test python3 /workspace/scripts/integration_network.py
+  pxe-fleet:network-test python3 /workspace/scripts/integration_network.py
 
 docker run --rm --privileged \
   --mount type=volume,src=pxe-fleet-validation,dst=/data \
   --mount "type=bind,src=$(pwd),dst=/workspace,readonly" \
-  ha-pxe-fleet:test python3 /workspace/scripts/integration_units.py
+  pxe-fleet:test python3 /workspace/scripts/integration_units.py
 ```
 
 The network check requires the Linux host's NFS server and OverlayFS support.
@@ -52,7 +52,7 @@ construction and staging, then checks that a second unchanged APT/image check
 reuses the prepared base without extraction or boot-file regeneration. The units check uses the
 real Podman generator and installs an APT application in an unpublished root.
 These checks do not substitute
-for booting physical Pi 3, 4 and 5 boards under Home Assistant OS.
+for booting physical Pi 3, 4 and 5 boards against the MicroOS deployment.
 
 Remove the disposable test volumes when finished:
 
@@ -85,7 +85,7 @@ checks both v6/v7 initramfs files and stages a Pi 2 SD/native payload. Remove th
 volume when finished. The ARM64 check covers v8/2712 and a Pi 4 SD payload.
 
 Hardware acceptance must cover Pi 1B/B+, Pi 2, Pi 3B/3B+ and Pi 4: power the Pi
-up first, start HA several minutes later, and verify unattended boot. Repeat with
+up first, start the controller several minutes later, and verify unattended boot. Repeat with
 DHCP unavailable, an interrupted TFTP download, NFS starting after TFTP, and an
 OS rollback. Check SD contents/checksums before and after repeated boots and
 updates. Verify native Ethernet boot separately on capable boards.

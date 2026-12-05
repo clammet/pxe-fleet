@@ -22,7 +22,7 @@ def main():
         parser.error("This command requires the eight-character serial suffix")
     request = {"command": args.command, "serial": args.serial}
     write_json(args.storage / "requests" / (uuid.uuid4().hex + ".json"), request)
-    print("Request queued; inspect the add-on log for the result")
+    print("Request queued; inspect the controller log for the result")
 
 
 if __name__ == "__main__":

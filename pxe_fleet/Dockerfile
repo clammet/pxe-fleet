@@ -20,4 +20,4 @@ COPY assets ./assets
 COPY bootloader/boot.cmd ./bootloader/boot.cmd
 COPY --from=bootloaders /work/out/bin ./bootloaders
 ENTRYPOINT ["/usr/bin/tini", "-g", "--"]
-CMD ["python3", "-m", "fleet.server"]
+CMD ["python3", "-m", "fleet.server", "--config", "/config/fleet.yaml"]
