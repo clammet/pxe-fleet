@@ -3,6 +3,6 @@ __pycache__/
 .pytest_cache/
 .venv/
 .DS_Store
-fleet.local.yaml
-boot-media/.cache/
-boot-media/out/
+fleet.local.json
+/dist/
+/downloads/

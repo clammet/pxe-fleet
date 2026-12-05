@@ -1,0 +1,20 @@
+{
+  "base_url": "http://192.0.2.10:8088/fleet/microos-20261202",
+  "installers": {
+    "aarch64": {
+      "archive": "../downloads/openSUSE-MicroOS.aarch64-ContainerHost-SelfInstall.install.tar",
+      "sha256": "REPLACE-WITH-THE-VERIFIED-ARCHIVE-SHA256"
+    }
+  },
+  "ssh_authorized_keys": ["REPLACE-WITH-YOUR-OPENSSH-PUBLIC-KEY"],
+  "rpm_repositories": {},
+  "clients": [
+    {
+      "mac": "52:54:00:12:34:56",
+      "hostname": "microos-worker",
+      "arch": "aarch64",
+      "quadlets": ["quadlets/web.container"],
+      "rpm": {"packages": ["jq"]}
+    }
+  ]
+}

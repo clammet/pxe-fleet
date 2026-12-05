@@ -1,0 +1,8 @@
+{
+  "name": "pxe-fleet",
+  "kind": "container",
+  "image": "docker.io/library/nginx:stable-alpine",
+  "ports": ["8088:80/tcp"],
+  "data_path": "/usr/share/nginx/html/fleet",
+  "health": {"kind": "http", "url": "http://127.0.0.1:8088/"}
+}
