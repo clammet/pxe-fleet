@@ -138,7 +138,15 @@ class Config:
             raise ValueError("The configuration did not pass Fleet validation. Check it with fleet.server --validate.") from exc
         return data, config, sha256(data).hexdigest()
 
+    def writable(self):
+        return self.path is None or (
+            os.access(self.path.parent, os.W_OK)
+            and not os.statvfs(self.path).f_flag & os.ST_RDONLY
+        )
+
     def save(self, request, registered):
+        if not self.writable():
+            raise ValueError("The Fleet configuration is mounted read-only.")
         data, config, version = self.read()
         if request["version"] != version:
             raise Conflict("Configuration changed. Close this form and refresh before editing again.")

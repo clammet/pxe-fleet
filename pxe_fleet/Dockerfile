@@ -10,7 +10,7 @@ RUN bash /source/build-tools.sh all
 FROM debian:trixie-slim
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3 python3-yaml ca-certificates curl dnsmasq-base nfs-kernel-server \
+    python3 python3-yaml python3-ruamel.yaml ca-certificates curl dnsmasq-base nfs-kernel-server \
     rpcbind util-linux e2fsprogs dosfstools mtools rsync xz-utils kmod \
     qemu-user-static binfmt-support tini squashfs-tools openssl \
     && rm -rf /var/lib/apt/lists/*
@@ -20,4 +20,4 @@ COPY assets ./assets
 COPY bootloader/boot.cmd ./bootloader/boot.cmd
 COPY --from=bootloaders /work/out/bin ./bootloaders
 ENTRYPOINT ["/usr/bin/tini", "-g", "--"]
-CMD ["python3", "-m", "fleet.server", "--config", "/config/fleet.yaml"]
+CMD ["python3", "-m", "fleet.server", "--config", "/config/fleet.yaml", "--dashboard"]

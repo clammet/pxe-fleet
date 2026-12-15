@@ -1,13 +1,16 @@
 """Exercise file edits and client health with no running controller."""
 
+from http.client import HTTPConnection
 import json
 from pathlib import Path
 import tempfile
+from threading import Thread
 import time
 import unittest
 
 import yaml
 
+from .__main__ import DashboardSocket, Handler, make_server
 from .config import Config, Conflict
 from .snapshot import Fleet, read_state
 
@@ -73,6 +76,42 @@ class DashboardTest(unittest.TestCase):
         with self.assertRaises(Conflict):
             self.save({"hostname": "lounge"})
         self.assertEqual(self.path.read_text(), new)
+
+    def test_private_socket_is_removed_when_the_dashboard_stops(self):
+        path = self.path.with_name("dashboard.sock")
+        with DashboardSocket(str(path), Handler):
+            self.assertTrue(path.is_socket())
+            self.assertEqual(path.stat().st_mode & 0o777, 0o660)
+        self.assertFalse(path.exists())
+        with self.assertRaises(ValueError):
+            make_server(self.fleet, "0.0.0.0", 0, "https://fleet.example.org")
+
+    def test_forwarded_dashboard_checks_origin_before_writing(self):
+        origin = "https://fleet.example.org"
+        with make_server(self.fleet, "127.0.0.1", 0, origin) as server:
+            thread = Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                connection = HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+                self.addCleanup(connection.close)
+                request = dict(version=self.version, action="edit", serial="1234abcd",
+                               fields={"hostname": "new-host"})
+                headers = {"Host": "fleet.example.org", "Content-Type": "application/json",
+                           "X-PXE-Dashboard": "1"}
+                for wrong_origin in ("https://other.example.org", None):
+                    extra = {"Origin": wrong_origin} if wrong_origin else {}
+                    connection.request("POST", "/api/fleet", json.dumps(request), {**headers, **extra})
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 403)
+                    response.read()
+                self.assertEqual(self.path.read_text(), CONFIG)
+                connection.request("POST", "/api/fleet", json.dumps(request), {**headers, "Origin": origin})
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200, response.read() if response.status != 200 else "")
+                self.assertEqual(json.loads(response.read())["clients"][0]["hostname"], "new-host")
+            finally:
+                server.shutdown()
+                thread.join()
 
     def test_rejected_edits_do_not_change_configuration(self):
         for fields in ({"ip": "192.0.2.10"}, {"os_storage": "ram"}, {"boot_options": ["kernel=override"]},

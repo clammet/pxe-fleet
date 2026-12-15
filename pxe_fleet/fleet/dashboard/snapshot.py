@@ -96,4 +96,5 @@ class Fleet:
             self.observe(clients, now)
             return dict(clients=clients, version=version, server=config.get("server_ip"),
                         demo=self.config.path is None, monitoring=bool(self.reports),
+                        writable=self.config.writable(),
                         now=now, activity=list(self.events), thermostat=self.thermostat)

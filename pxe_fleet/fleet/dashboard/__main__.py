@@ -2,8 +2,12 @@
 
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import IPv4Address
 import json
+import os
 from pathlib import Path
+import re
+from socketserver import ThreadingMixIn, UnixStreamServer
 import time
 from urllib.parse import urlsplit
 
@@ -14,11 +18,16 @@ from .demo import example
 from .snapshot import Fleet, read_state
 
 STATIC = Path(__file__).with_name("static")
+CONTAINER_PORT = 8110
 FILES = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
          "/style.css": ("style.css", "text/css"), "/art.svg": ("art.svg", "image/svg+xml")}
 
 
 class Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(15)
+
     def reply(self, code, body, mime="application/json"):
         if isinstance(body, dict):
             body = json.dumps(body).encode()
@@ -31,16 +40,16 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def allowed(self):
-        port = self.server.server_port
+    def allowed(self, *, writing=False):
         host = self.headers.get("Host")
-        return (host in (f"localhost:{port}", f"127.0.0.1:{port}")
-                and self.headers.get("Origin", f"http://{host}") == f"http://{host}")
+        origin = self.headers.get("Origin")
+        expected = self.server.origins.get(host)
+        return expected is not None and (origin == expected or (origin is None and not writing))
 
     def do_GET(self):
         path = urlsplit(self.path).path
         if not self.allowed():
-            self.reply(403, {"error": "Use the local dashboard address."})
+            self.reply(403, {"error": "Use the configured dashboard address."})
         elif path in FILES:
             name, mime = FILES[path]
             self.reply(200, (STATIC / name).read_bytes(), mime)
@@ -50,8 +59,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(404, {"error": "Unknown path."})
 
     def do_POST(self):
-        if not self.allowed() or self.headers.get("X-PXE-Dashboard") != "1":
-            self.reply(403, {"error": "Use the local dashboard to edit clients."})
+        if not self.allowed(writing=True) or self.headers.get("X-PXE-Dashboard") != "1":
+            self.reply(403, {"error": "Use the configured dashboard address to edit clients."})
             return
         if self.path != "/api/fleet" or self.headers.get_content_type() != "application/json":
             self.reply(400, {"error": "Invalid request."})
@@ -86,6 +95,65 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def make_server(fleet, bind, port, origin=None):
+    bind = IPv4Address(bind)
+    if not bind.is_loopback:
+        raise ValueError("Use a Unix socket behind an authenticated gateway for network access.")
+    if origin is not None:
+        if not re.fullmatch(r"https?://[a-z0-9.-]+(?::[1-9][0-9]{0,4})?", origin):
+            raise ValueError("Use an HTTP or HTTPS dashboard origin without a path.")
+        parsed = urlsplit(origin)
+        default_port = 443 if parsed.scheme == "https" else 80
+        host = parsed.hostname if parsed.port == default_port else parsed.netloc
+        origins = {host: f"{parsed.scheme}://{host}"}
+    else:
+        hosts = [str(bind), "localhost"]
+        origins = {}
+    server = ThreadingHTTPServer((str(bind), port), Handler)
+    if not origins:
+        hosts = [f"{host}:{server.server_port}" if server.server_port != 80 else host for host in hosts]
+        origins = {host: f"http://{host}" for host in hosts}
+    server.origins = origins
+    server.fleet = fleet
+    print(f"PXE Fleet dashboard listening on {bind}:{server.server_port}", flush=True)
+    return server
+
+
+class DashboardSocket(ThreadingMixIn, UnixStreamServer):
+    daemon_threads = True
+    origins = {"localhost": "http://localhost"}
+
+    def server_bind(self):
+        path = Path(self.server_address)
+        if path.is_socket():
+            path.unlink()
+        super().server_bind()
+        self.bound_path = path
+        path.chmod(0o660)
+
+    def server_close(self):
+        super().server_close()
+        if hasattr(self, "bound_path"):
+            self.bound_path.unlink(missing_ok=True)
+
+
+def container_server(config, storage):
+    socket_path = os.environ.get("PXE_FLEET_DASHBOARD_SOCKET")
+    bind = os.environ.get("PXE_FLEET_DASHBOARD_BIND", "127.0.0.1")
+    if socket_path:
+        server = DashboardSocket(socket_path, Handler)
+        server.fleet = Fleet(Config(config), lambda _: read_state(storage / "state.json"))
+        print("PXE Fleet dashboard listening on its Unix socket", flush=True)
+        return server
+    if bind == "off":
+        return None
+    port = int(os.environ.get("PXE_FLEET_DASHBOARD_PORT", CONTAINER_PORT))
+    if not 1 <= port <= 65535:
+        raise ValueError("PXE_FLEET_DASHBOARD_PORT must be between 1 and 65535.")
+    fleet = Fleet(Config(config), lambda _: read_state(storage / "state.json"))
+    return make_server(fleet, bind, port, os.environ.get("PXE_FLEET_DASHBOARD_ORIGIN"))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
@@ -93,6 +161,8 @@ def main():
     source.add_argument("--config", type=Path, help="Fleet YAML or JSON configuration")
     parser.add_argument("--state", type=Path, help="Controller state.json for live monitoring")
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--bind", default="127.0.0.1", help="IPv4 address to listen on")
+    parser.add_argument("--origin", help="Browser origin if the dashboard is forwarded")
     args = parser.parse_args()
     if args.demo and args.state:
         parser.error("--demo cannot use controller files")
@@ -104,9 +174,7 @@ def main():
         fleet.snapshot()
     except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError, AttributeError):
         parser.error("Cannot read Fleet configuration or state. Check file paths, format and permissions.")
-    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
-        server.fleet = fleet
-        print(f"PXE Fleet dashboard at http://127.0.0.1:{server.server_port}", flush=True)
+    with make_server(fleet, args.bind, args.port, args.origin) as server:
         try:
             server.serve_forever()
         except KeyboardInterrupt:

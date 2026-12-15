@@ -4,23 +4,24 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Clients · PXE Fleet</title>
-  <link rel="icon" href="/art.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/style.css">
-  <script src="/app.js" defer></script>
+  <link rel="icon" href="./art.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./style.css">
+  <script src="./app.js" defer></script>
 </head>
 <body>
 <header>
   <div class="wrap bar">
-    <a class="brand" href="#clients"><svg aria-hidden="true"><use href="/art.svg#logo"/></svg>PXE Fleet</a>
+    <a class="brand" href="#clients"><svg aria-hidden="true"><use href="./art.svg#logo"/></svg>PXE Fleet</a>
     <nav aria-label="Main">
-      <a href="#clients"><svg><use href="/art.svg#devices"/></svg>Clients</a>
-      <a href="#activity"><svg><use href="/art.svg#pulse"/></svg>Activity</a>
+      <a href="#clients"><svg><use href="./art.svg#devices"/></svg>Clients</a>
+      <a href="#activity"><svg><use href="./art.svg#pulse"/></svg>Activity</a>
     </nav>
     <div class="tools">
+      <a id="home-stack" class="link" href="/" hidden>Home Stack</a>
       <span id="demo" hidden>Demo</span>
       <span id="server"></span>
       <button id="theme" class="icon" aria-label="Toggle dark mode" title="Toggle dark mode"></button>
-      <button id="help" class="icon" aria-label="Dashboard help" title="Dashboard help"><svg><use href="/art.svg#help"/></svg></button>
+      <button id="help" class="icon" aria-label="Dashboard help" title="Dashboard help"><svg><use href="./art.svg#help"/></svg></button>
     </div>
   </div>
 </header>
@@ -29,8 +30,8 @@
     <h1 id="title">Client overview</h1>
     <div class="tools">
       <span id="synced" role="status">Connecting…</span>
-      <button class="button square" id="refresh" title="Refresh now" aria-label="Refresh now"><svg><use href="/art.svg#refresh"/></svg></button>
-      <button class="button primary" id="add" disabled><svg><use href="/art.svg#plus"/></svg>Add client</button>
+      <button class="button square" id="refresh" title="Refresh now" aria-label="Refresh now"><svg><use href="./art.svg#refresh"/></svg></button>
+      <button class="button primary" id="add" disabled><svg><use href="./art.svg#plus"/></svg>Add client</button>
     </div>
   </div>
   <p id="error" class="notice error" role="alert" hidden></p>
@@ -39,7 +40,7 @@
     <div id="metrics" aria-label="Filter by status"></div>
     <div class="panel">
       <div class="toolbar">
-        <label class="search"><svg><use href="/art.svg#search"/></svg>
+        <label class="search"><svg><use href="./art.svg#search"/></svg>
           <input id="query" type="search" placeholder="Search hostname, IP or serial…" aria-label="Search hostname, IP or serial">
         </label>
         <label class="select"><select id="status" aria-label="Filter by status">
@@ -53,8 +54,8 @@
           <option value="pi3">Pi 3</option><option value="pi4">Pi 4</option><option value="pi5">Pi 5</option>
         </select></label>
         <div class="segmented" role="group" aria-label="View">
-          <button class="icon" id="list" title="List view" aria-label="List view"><svg><use href="/art.svg#list"/></svg></button>
-          <button class="icon" id="grid" title="Grid view" aria-label="Grid view"><svg><use href="/art.svg#grid"/></svg></button>
+          <button class="icon" id="list" title="List view" aria-label="List view"><svg><use href="./art.svg#list"/></svg></button>
+          <button class="icon" id="grid" title="Grid view" aria-label="Grid view"><svg><use href="./art.svg#grid"/></svg></button>
         </div>
       </div>
       <div id="results"></div>

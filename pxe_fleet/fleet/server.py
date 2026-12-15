@@ -343,6 +343,7 @@ def main():
     parser.add_argument("--config", type=Path, required=True, help="Fleet configuration YAML")
     parser.add_argument("--storage", type=Path, default=Path("/data/fleet"))
     parser.add_argument("--validate", action="store_true")
+    parser.add_argument("--dashboard", action="store_true", help="Start the container dashboard")
     args = parser.parse_args()
     try:
         cfg = validate(yaml.safe_load(args.config.read_text()))
@@ -363,16 +364,26 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
     services = Services(store, cfg)
-    server = ThreadingHTTPServer((cfg["server_ip"], cfg["control_port"]), handler(store, cfg))
-    servers = [server]
-    if any("alpine" in entry["client"] for entry in store.state["clients"].values()) or (store.path / "ram-https.pem").exists():
-        context, cfg["ram_tls"] = ram.identity(store.path)
-        https_server = ram.Server((cfg["server_ip"], cfg["ram_https_port"]), store, context)
-        servers.append(https_server)
-    for listener in servers:
-        threading.Thread(target=listener.serve_forever, daemon=True).start()
-    build_thread = None
-    try:
+    with ExitStack() as listeners:
+        listeners.callback(services.close)
+        control = ThreadingHTTPServer((cfg["server_ip"], cfg["control_port"]), handler(store, cfg))
+        servers = [listeners.enter_context(control)]
+        if any("alpine" in entry["client"] for entry in store.state["clients"].values()) or (store.path / "ram-https.pem").exists():
+            context, cfg["ram_tls"] = ram.identity(store.path)
+            https_server = ram.Server((cfg["server_ip"], cfg["ram_https_port"]), store, context)
+            servers.append(listeners.enter_context(https_server))
+        if args.dashboard:
+            from .dashboard.__main__ import container_server
+            try:
+                dashboard = container_server(args.config, args.storage)
+            except (ValueError, OSError) as exc:
+                parser.error(f"Cannot start dashboard: {exc}")
+            if dashboard is not None:
+                servers.append(listeners.enter_context(dashboard))
+        for listener in servers:
+            threading.Thread(target=listener.serve_forever, daemon=True).start()
+            listeners.callback(listener.shutdown)
+        build_thread = None
         services.start()
         next_check = 0
         while not stop.wait(2):
@@ -389,11 +400,6 @@ def main():
                 build_thread = threading.Thread(target=build, daemon=True)
                 build_thread.start()
                 next_check = time.monotonic() + cfg["os_check_hours"] * 3600
-    finally:
-        for listener in servers:
-            listener.shutdown()
-            listener.server_close()
-        services.close()
 
 
 if __name__ == "__main__":

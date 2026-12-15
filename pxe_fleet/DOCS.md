@@ -26,7 +26,7 @@ loads them before U-Boot. Subsequent automatic slot updates apply the client
 and fleet configuration aligned. SD boot requires the reserved `gpu_mem=32` layout.
 
 The container reads `/config/fleet.yaml` by default. The
-[MicroOS Quadlet](../deploy/pxe-fleet.container) mounts that file read-only and
+[MicroOS Quadlet](../deploy/pxe-fleet.container) mounts the configuration directory and
 keeps durable controller state in `/var/lib/pxe-fleet` on the host. See the
 [deployment instructions](../README.md#deploy-on-home-stack-microos) and
 [example fleet configuration](../examples/fleet.yaml). Other Linux container
@@ -358,9 +358,34 @@ snapshot does not capture the persistent state under `/var`.
 
 ## Client dashboard
 
-The dashboard runs separately from the controller. From a PXE Fleet checkout
-with Python 3.11 or newer, install the dashboard dependencies in a virtual
-environment and start the demo:
+The container starts the dashboard with the controller. It shares the
+controller's config file and reads the live journal from its storage directory.
+By default it listens on `127.0.0.1:8110` in the container's network namespace.
+With host networking, that is the host's loopback address.
+
+For network access, use an authenticated host gateway. Set
+`PXE_FLEET_DASHBOARD_SOCKET` to a socket path inside a private, shared directory
+that the controller can write and the gateway account can traverse. The socket
+uses mode `0660`; a set-group-ID directory can give it the gateway's group.
+The gateway should authorize every request, then relay HTTP over the socket
+with `Host: localhost`. Include `Origin: http://localhost` and
+`X-PXE-Dashboard: 1` when relaying an authorized edit. Home Stack uses this
+socket with its existing passkey session.
+
+On deployments that use the local TCP listener instead, set
+`PXE_FLEET_DASHBOARD_PORT` to change port 8110, or set
+`PXE_FLEET_DASHBOARD_BIND=off` to disable it. TCP listeners only accept IPv4
+loopback addresses. Set `PXE_FLEET_DASHBOARD_ORIGIN` if a trusted forwarding
+service preserves a different browser-facing Host and Origin.
+
+To allow edits, mount the configuration directory writable so the dashboard
+can atomically replace the file. A read-only configuration mount supports
+monitoring. Restart the controller after saving to apply the new configuration.
+
+### Run a standalone dashboard
+
+From a PXE Fleet checkout with Python 3.11 or newer, install the dependencies
+in a virtual environment and start the demo:
 
 ```sh
 python3 -m pip install -r pxe_fleet/fleet/dashboard/requirements.txt
@@ -378,8 +403,8 @@ your configuration file and the `state.json` in the controller's storage directo
 PYTHONPATH=pxe_fleet python3 -m fleet.dashboard --config ./fleet.yaml --state ./data/fleet/state.json
 ```
 
-- The dashboard listens on loopback, uses port 8080 by default and has no login.
-  Run it under a trusted local account. Use `--port` to change the port.
+- The standalone dashboard defaults to loopback and port 8080.
+  Use `--bind`, `--port` and `--origin` to change the listener.
 - The browser refreshes every 10 seconds. Clients with no reports are waiting.
   Reports older than two minutes appear offline. The activity view shows changes
   observed during polling and resets when the dashboard process stops.

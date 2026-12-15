@@ -23,3 +23,55 @@ jobs:
           docker run --rm
           --mount "type=bind,src=${PWD}/examples/fleet.yaml,dst=/config/fleet.yaml,readonly"
           pxe-fleet:ci python3 -m fleet.server --config /config/fleet.yaml --validate
+      - name: Check the controller and dashboard in the same container
+        shell: bash
+        run: |
+          config_dir=$(mktemp -d)
+          container=
+          trap 'if [ -n "$container" ]; then docker stop "$container"; fi; rm -r "$config_dir"' EXIT
+          sed 's/^server_ip:.*/server_ip: 127.0.0.1/' examples/alpine-ram.yaml > "$config_dir/fleet.yaml"
+          container=$(docker run --rm --network none --detach \
+            -e PXE_FLEET_DASHBOARD_BIND=off -e PXE_FLEET_DASHBOARD_SOCKET=/tmp/fleet-dashboard.sock \
+            --mount "type=bind,src=$config_dir,dst=/config" pxe-fleet:ci)
+          docker exec -i "$container" python3 - <<'PY'
+          import http.client
+          import json
+          import socket
+          import time
+
+          class FleetSocket(http.client.HTTPConnection):
+              def connect(self):
+                  self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                  self.sock.settimeout(self.timeout)
+                  self.sock.connect("/tmp/fleet-dashboard.sock")
+
+          def request(method, body=None, headers=None):
+              connection = FleetSocket("localhost", timeout=2)
+              try:
+                  connection.request(method, "/api/fleet", body, headers or {})
+                  with connection.getresponse() as response:
+                      assert response.status == 200
+                      return json.load(response)
+              finally:
+                  connection.close()
+
+          for attempt in range(40):
+              try:
+                  state = request("GET")
+                  break
+              except OSError:
+                  if attempt == 39:
+                      raise
+                  time.sleep(0.25)
+
+          assert state["monitoring"] and state["writable"]
+          client, = state["clients"]
+          assert client["status"] == "waiting"
+          with socket.create_connection(("127.0.0.1", 8099), timeout=2):
+              pass
+          edit = dict(action="edit", serial=client["serial"], version=state["version"],
+                      fields={"hostname": "dashboard-test"})
+          headers = {"Content-Type": "application/json", "X-PXE-Dashboard": "1", "Origin": "http://localhost"}
+          assert request("POST", json.dumps(edit), headers)["clients"][0]["needs_reload"]
+          PY
+          grep -q 'hostname: dashboard-test' "$config_dir/fleet.yaml"

@@ -4,7 +4,8 @@ const $ = selector => document.querySelector(selector);
 const dialog = $("dialog");
 const escapeHTML = value => String(value ?? "").replace(/[&<>"']/g, ch =>
   ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"})[ch]);
-const icon = name => `<svg aria-hidden="true"><use href="/art.svg#${name}"/></svg>`;
+const icon = name => `<svg aria-hidden="true"><use href="./art.svg#${name}"/></svg>`;
+$("#home-stack").hidden = location.pathname !== "/fleet/";
 const statuses = {online: "Online", attention: "Needs attention", offline: "Offline",
                   waiting: "Waiting", unknown: "Unknown"};
 const columns = {hostname: "Client", status: "Status", ip: "IP address", model: "Model",
@@ -55,21 +56,25 @@ async function sync(change) {
   const token = busy = Symbol();
   $("#refresh").disabled = true;
   try {
-    const response = await fetch("/api/fleet", change ? {
+    const response = await fetch("./api/fleet", change ? {
       method: "POST", body: JSON.stringify(change),
       headers: {"Content-Type": "application/json", "X-PXE-Dashboard": "1"}
     } : {});
+    if (response.status === 401 && !$("#home-stack").hidden) {
+      location.replace("/");
+      return;
+    }
     const result = await response.json();
     if (busy !== token) return;
     if (!response.ok) throw new Error(result.error || "Fleet request failed.");
     data = result;
     updatedAt = Date.now();
     $("#error").hidden = true;
-    $("#add").disabled = false;
     $("#demo").hidden = !data.demo;
     $("#server").innerHTML = icon("server") + escapeHTML(data.server || "Local config");
     const notes = [];
     if (!data.monitoring) notes.push("Configuration only. Connect a controller state file with --state for live health.");
+    if (!data.writable) notes.push("Read-only configuration. Mount the Fleet configuration directory writable to edit clients.");
     if (change) {
       dialog.close();
       if (change.action === "add") clearFilters();
@@ -124,7 +129,8 @@ function render() {
   });
   $("#title").textContent = activity ? "Activity" : "Client overview";
   document.title = (activity ? "Activity" : "Clients") + " · PXE Fleet";
-  $("#add").hidden = activity;
+  $("#add").hidden = activity || data?.writable === false;
+  $("#add").disabled = !data;
   if (!data) return;
   $("#activity").hidden = !activity;
   $("#clients").hidden = activity;
@@ -240,11 +246,13 @@ function details(serial) {
     ${c.updating ? "<p>Application update in progress</p>" : ""}
     ${c.trial ? "<p>SD trial boot in progress</p>" : ""}
     ${c.boot_options.length ? `<h3>Boot options</h3><pre>${escapeHTML(c.boot_options.join("\n"))}</pre>` : ""}`,
-    `<button class="link danger" id="remove">Remove client</button>
-     <button id="edit" class="button primary">${icon("edit")}Edit client</button>`);
+    data.writable ? `<button class="link danger" id="remove">Remove client</button>
+     <button id="edit" class="button primary">${icon("edit")}Edit client</button>` : "");
   selected = serial;
-  $("#edit").onclick = () => edit(c);
-  $("#remove").onclick = () => remove(c);
+  if (data.writable) {
+    $("#edit").onclick = () => edit(c);
+    $("#remove").onclick = () => remove(c);
+  }
 }
 
 function remove(c) {
