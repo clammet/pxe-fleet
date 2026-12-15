@@ -175,12 +175,9 @@ application secrets.
 
 ## CI and troubleshooting
 
-Push/PR CI checks the protocol, FAT image construction, interrupted SD writes, trial/rollback state and shell syntax. The
-manual **Build SD boot media** GitHub Actions workflow cross-compiles every loader
-and produces a downloadable ZIP artifact for each model. Provide the serial and
-server address when dispatching it; these become visible workflow inputs and
-artifact metadata. Artifacts are retained for 14 days and are not published as
-container images or GitHub releases.
+CI checks the protocol, FAT image construction, interrupted SD writes,
+trial/rollback state and shell syntax using test data. Prepare and flash each
+device's SD card locally with the steps in [Build a card](#build-a-card).
 
 HDMI and 115200-baud UART show retries. Check the Pi serial, DHCP reservation,
 Ethernet link, and the server's TFTP UDP 69 and NFS TCP 2049 availability. The controller must

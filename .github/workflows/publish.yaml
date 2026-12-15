@@ -12,7 +12,7 @@ jobs:
     if: vars.ENABLE_RELEASE_PUBLISHING == 'true'
     runs-on: ubuntu-24.04-arm
     permissions:
-      contents: read
+      contents: write
       packages: write
     concurrency:
       group: pxe-fleet-publish
@@ -32,8 +32,10 @@ jobs:
         shell: bash
         run: |
           docker run --rm --network none --entrypoint python3 \
-            --volume "$GITHUB_WORKSPACE/tests:/tests:ro" \
-            pxe-fleet:release -m unittest discover -s /tests
+            --volume "$GITHUB_WORKSPACE:/tests:ro" \
+            pxe-fleet:release -m unittest discover -s /tests/tests
+          docker run --rm --network none --entrypoint python3 \
+            pxe-fleet:release -m unittest fleet.dashboard.test_dashboard
           for example in fleet.yaml alpine-ram.yaml; do
             docker run --rm --network none -i pxe-fleet:release \
               python3 -m fleet.server --config /dev/stdin --validate < "examples/$example"
@@ -44,13 +46,30 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - name: Push the version and latest tags
+        id: push
         shell: bash
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           docker tag pxe-fleet:release "$image:$GITHUB_REF_NAME"
           docker push "$image:$GITHUB_REF_NAME"
           latest=$(git tag --sort=-version:refname | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ && !found { print; found=1 }')
+          is_latest=false
           if [[ "$GITHUB_REF_NAME" == "$latest" ]]; then
             docker tag pxe-fleet:release "$image:latest"
             docker push "$image:latest"
+            is_latest=true
           fi
+          printf 'is_latest=%s\n' "$is_latest" >> "$GITHUB_OUTPUT"
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IS_LATEST: ${{ steps.push.outputs.is_latest }}
+        shell: bash
+        run: |
+          if draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null) && [[ "$draft" == false ]]; then
+            exit 0
+          fi
+          notes=$(printf 'Pull the ARM64 controller image.\n\n    podman pull ghcr.io/%s:%s\n\nSee the [local SD boot media guide](%s/%s/blob/%s/boot-media/README.md) to prepare a card.\n' \
+            "${GITHUB_REPOSITORY,,}" "$GITHUB_REF_NAME" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME")
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+            --latest="$IS_LATEST" --notes "$notes" --generate-notes

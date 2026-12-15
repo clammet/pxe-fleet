@@ -74,9 +74,8 @@ these tools plus `e2fsprogs` for container disk identity/preservation checks;
 checks whose required tools are absent are explicitly skipped.
 
 Run `./boot-media/build.sh all` to cross-compile all five loaders. See
-[boot-media/README.md](boot-media/README.md) for preparing per-device images.
-The manual **Build SD boot media** workflow also builds every variant and uploads
-per-model SD image artifacts, with no registry/release publication.
+[boot-media/README.md](boot-media/README.md) for preparing and flashing per-device
+images locally.
 
 For the new ARMv6/v7 path, run `scripts/integration_build.py --arch armhf` using
 the privileged image-check command above and a **different disposable volume**
