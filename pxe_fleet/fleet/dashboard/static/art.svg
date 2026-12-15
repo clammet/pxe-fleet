@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36">
+  <symbol id="logo" viewBox="0 0 36 36" fill="none">
+    <path fill="#1841c7" d="m2 23 16-8 16 8v3l-16 8L2 26z"/>
+    <path fill="#3262f7" stroke="white" stroke-width="1.5" d="m1 16 17-8.5L35 16v4l-17 8.5L1 20z"/>
+    <path fill="#507aff" stroke="white" stroke-width="1.5" d="M1 9.5 18 1l17 8.5v4L18 22 1 13.5z"/>
+    <path fill="#2354e9" d="M2 10 18 18v3L2 13zM2 16.5l16 8v3l-16-8z"/>
+    <path fill="white" d="m11 9.6 7-3.5 7 3.5-7 3.5z"/>
+  </symbol>
+  <symbol id="devices" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 21h8m-4-3v3"/></symbol>
+  <symbol id="pulse" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+  <symbol id="server" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.5M7 17.5h.5"/></symbol>
+  <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></symbol>
+  <symbol id="moon" viewBox="0 0 24 24"><path d="M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z"/></symbol>
+  <symbol id="help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M9.3 9.2a2.8 2.8 0 1 1 4.1 2.5c-1 .6-1.4 1.2-1.4 2.1M12 17h.01"/></symbol>
+  <symbol id="refresh" viewBox="0 0 24 24"><path d="M20 4v6h-6M4 20v-6h6m10-4a8.3 8.3 0 0 0-15-3m-1 7a8.3 8.3 0 0 0 15 3"/></symbol>
+  <symbol id="search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></symbol>
+  <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+  <symbol id="list" viewBox="0 0 24 24"><path d="M4 5h.5M4 12h.5M4 19h.5M9 5h11M9 12h11M9 19h11"/></symbol>
+  <symbol id="grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
+  <symbol id="edit" viewBox="0 0 24 24"><path d="m15 5 4 4m-16 12 5-1L21 7a1.5 1.5 0 0 0 0-2l-2-2a1.5 1.5 0 0 0-2 0L4 16z"/></symbol>
+  <symbol id="chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+  <symbol id="sort" viewBox="0 0 24 24"><path d="m8 9 4-4 4 4M8 15l4 4 4-4"/></symbol>
+  <symbol id="up" viewBox="0 0 24 24"><path d="M12 20V4m-6 6 6-6 6 6"/></symbol>
+  <symbol id="down" viewBox="0 0 24 24"><path d="M12 4v16m-6-6 6 6 6-6"/></symbol>
+  <defs>
+    <linearGradient id="blue" x2=".85" y2="1"><stop stop-color="#88baff"/><stop offset="1" stop-color="#3064f6"/></linearGradient>
+    <linearGradient id="green" x2=".2" y2="1"><stop stop-color="#72e8c0"/><stop offset="1" stop-color="#0db285"/></linearGradient>
+    <linearGradient id="orange" x2=".3" y2="1"><stop stop-color="#ffdc78"/><stop offset="1" stop-color="#ffa01b"/></linearGradient>
+    <linearGradient id="gray" x2=".25" y2="1"><stop stop-color="#c8d3e3"/><stop offset="1" stop-color="#8190a9"/></linearGradient>
+    <g id="rack">
+      <path d="M11 22 47 6l36 16v11L47 50 11 33Z" fill="#2a54d9"/>
+      <path d="m11 22 36 16v12L11 33z" fill="#548bff"/>
+      <path d="M11 22 47 5l36 17-36 17Z" fill="url(#blue)" stroke="#bddaff" stroke-linejoin="round"/>
+      <path d="m17 31 9 4" stroke="white" stroke-width="2.5" stroke-linecap="round"/>
+      <path d="m60 38 17-8" stroke="#183ab4" stroke-width="2.5" stroke-linecap="round" stroke-dasharray="1 4"/>
+    </g>
+  </defs>
+  <symbol id="total" viewBox="0 0 96 84" stroke="none">
+    <path d="m3 61 44-21 45 21-45 21Z" fill="#3672ff" opacity=".13"/>
+    <use href="#rack" y="27"/><use href="#rack" y="13"/><use href="#rack" y="-1"/>
+    <path d="m32 21 15-7 15 7-15 7z" fill="#e7f3ff"/>
+  </symbol>
+  <symbol id="online" viewBox="0 0 96 84" stroke="none">
+    <ellipse fill="#1db787" cx="48" cy="72" rx="33" ry="7" opacity=".16"/>
+    <circle cx="52" cy="43" r="31" fill="#089978"/>
+    <circle cx="46" cy="40" r="31" fill="url(#green)" stroke="#7cebc7" stroke-width="1.5"/>
+    <path d="m32 40 10 10 18-20" fill="none" stroke="#fff" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </symbol>
+  <symbol id="attention" viewBox="0 0 96 84" stroke="none">
+    <ellipse fill="#f49f10" cx="49" cy="70" rx="40" ry="7" opacity=".16"/>
+    <path fill="#ea8611" d="M39 16q10-14 20 1l29 43q4 12-9 12l-58-1q-12-2-6-13z"/>
+    <path fill="url(#orange)" stroke="#ffd06c" stroke-width="1.5" d="M37 16q8-14 16 0l27 41q6 11-7 11H17q-13 0-6-12z"/>
+    <path stroke="white" stroke-width="6" stroke-linecap="round" d="M45 30v13m0 12v.5"/>
+  </symbol>
+  <symbol id="offline" viewBox="0 0 96 84" stroke="none">
+    <ellipse fill="#8092b0" cx="49" cy="70" rx="38" ry="7" opacity=".16"/>
+    <path fill="#74839c" d="M26 65a18 18 0 0 1-5-35q4-17 25-17 23-1 30 19a17 17 0 0 1-3 34Z"/>
+    <path fill="url(#gray)" stroke="#ced8e6" stroke-width="1.5" d="M22 61a17 17 0 0 1-3-34 25 25 0 0 1 48 3 16 16 0 0 1 2 31Z"/>
+    <path stroke="#75829b" stroke-width="8" stroke-linecap="round" d="m21 13 52 56"/>
+    <path stroke="#f5f8fc" stroke-width="5" stroke-linecap="round" d="m19 11 52 56"/>
+  </symbol>
+  <symbol id="board" viewBox="0 0 52 44" stroke="none">
+    <path fill="#12684b" d="M2 17v7l20 14 28-14v-8L30 6Z"/>
+    <path fill="#2da777" d="M2 17 30 4l20 13-28 15Z"/>
+    <path fill="#76ce9a" d="m5 17 25-12 1 1L7 18Z"/>
+    <path d="m9 17 20-10" stroke="#2d3641" stroke-width="3"/>
+    <path d="m9 16 20-10" stroke="#ffd05d" stroke-width="2.5" stroke-dasharray="1.5 1"/>
+    <path fill="#172730" d="m17 19 11-6 8 5v3l-11 6-8-5z"/>
+    <path fill="#35414a" d="m17 19 11-6 8 5-11 6z"/>
+    <path fill="#c4d2d6" d="m3 15 6-3 6 4v6l-6 3-6-4z"/>
+    <path fill="#66727e" d="m3 15 6 4v6l-6-4z"/>
+    <path fill="#333f4e" d="m4 17 4 3v3l-4-3z"/>
+    <path fill="#ccd6d9" d="m31 10 7-4 9 5v7l-7 4-9-6zm-7 18 9-5 5 3v6l-9 5-5-3z"/>
+    <path fill="#7e8a97" d="m40 15 7-4v7l-7 4zm-11 16 9-5v6l-9 5z"/>
+    <path fill="#243743" d="m41 16 5-3v4l-5 3zm-11 16 7-4v2l-7 4z"/>
+    <circle cx="18" cy="27" r="1.4" fill="#ffe086"/><circle cx="43" cy="22" r="1.4" fill="#ffe086"/>
+  </symbol>
+  <use href="#logo"/>
+</svg>

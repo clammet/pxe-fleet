@@ -1,0 +1,52 @@
+#!/bin/sh
+# Source inside initramfs after selecting a compressed Fleet generation.
+fleet_mount_image()
+{
+    image_url=
+    image_sha=
+    image_key=
+    image_limit=256M
+    data_limit=16M
+    for argument in $(cat /proc/cmdline); do
+        case "$argument" in
+            fleet.image=*) image_url=${argument#*=} ;;
+            fleet.image_sha=*) image_sha=${argument#*=} ;;
+            fleet.image_key=*) image_key=${argument#*=} ;;
+            fleet.ram_root_size=*) image_limit=${argument#*=} ;;
+            fleet.ram_data_size=*) data_limit=${argument#*=} ;;
+        esac
+    done
+    [ -n "$image_url" ] && [ -n "$image_sha" ] && [ -n "$image_key" ] || return 1
+
+    nfs_top
+    modprobe af_packet
+    wait_for_udev 10
+    configure_networking
+
+    # The initramfs-tools handoff moves /run under the new root. Retain the
+    # already verified loop backing and overlay mounts there across that move.
+    storage=/run/fleet-root
+    mkdir -p "$storage" || return 1
+    /bin/fleet-mount -t tmpfs -o "mode=0700,nosuid,nodev,size=$image_limit,nr_inodes=128" fleet-image "$storage" || return 1
+    image=$storage/root.squashfs
+    until /bin/fleet-curl --disable --noproxy '*' --fail --silent --show-error --insecure \
+             --pinnedpubkey "sha256//$image_key" --connect-timeout 10 --max-time 300 \
+             --output "$image" "$image_url" &&
+          printf '%s  %s\n' "$image_sha" "$image" | /bin/fleet-sha256sum -c -; do
+        rm -f "$image"
+        echo "PXE Fleet: RAM image download failed; retrying in 10 seconds" >&2
+        sleep 10
+    done
+    for module in loop squashfs overlay; do
+        modprobe "$module" || return 1
+    done
+    mkdir -p "$storage/lower" "$storage/write" || return 1
+    /bin/fleet-mount -t squashfs -o ro,loop,nodev "$image" "$storage/lower" || return 1
+    /bin/fleet-mount -t tmpfs -o mode=0700,nosuid,nodev,size=32M,nr_inodes=8192 fleet-write "$storage/write" || return 1
+    mkdir -p "$storage/write/upper" "$storage/write/work" || return 1
+    /bin/fleet-mount -t overlay -o "lowerdir=$storage/lower,upperdir=$storage/write/upper,workdir=$storage/write/work" \
+        fleet-root "${rootmnt}" || return 1
+    mkdir -p "${rootmnt}/appdata" "${rootmnt}/tmp" || return 1
+    /bin/fleet-mount -t tmpfs -o "mode=0755,nosuid,nodev,size=$data_limit,nr_inodes=1024" fleet-appdata "${rootmnt}/appdata" || return 1
+    /bin/fleet-mount -t tmpfs -o mode=1777,nosuid,nodev,noexec,size=8M,nr_inodes=2048 fleet-tmp "${rootmnt}/tmp" || return 1
+}

@@ -16,7 +16,8 @@ StopTimeout=25
 [Service]
 StateDirectory=pxe-fleet
 StateDirectoryMode=0700
-ExecStartPre=modprobe -a loop nfsd
+ExecStartPre=modprobe loop
+ExecStartPre=-modprobe nfsd
 Restart=on-failure
 RestartSec=10s
 TimeoutStopSec=45s

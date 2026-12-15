@@ -244,13 +244,19 @@ def update_apps(spec):
         run(["podman", "auto-update", "--rollback=true", "--authfile=/appdata/.fleet/registry-auth.json"], timeout=1800)
 
 
-def agent(spec):
+def systemd_reboot(tryboot):
+    args = ["--reboot-argument=0 tryboot"] if tryboot else []
+    run(["systemctl", "reboot", *args], timeout=30)
+
+
+def agent(spec, *, ready_check=healthy, update=update_apps, reboot=systemd_reboot, update_interval=None):
     if __package__:
         from .sdclient import detect
     else:
         from fleet_sd import detect
     boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     sd = detect(spec, boot_id)
+    update_interval = spec["app_update_minutes"] * 60 if update_interval is None else update_interval
     next_update = time.monotonic()
     future = None
     error = None
@@ -258,7 +264,7 @@ def agent(spec):
     healthy_since = None
     while True:
         try:
-            ready = healthy(spec)
+            ready = ready_check(spec)
             healthy_since = (healthy_since or time.monotonic()) if ready else None
             if future and future.done():
                 try:
@@ -271,7 +277,7 @@ def agent(spec):
             # The local deadline also works if the control endpoint disappears
             # after a firmware-only trial. Finish any in-flight app update first.
             if sd and future is None and sd.expire_trial():
-                run(["systemctl", "reboot"], timeout=30)
+                reboot(False)
                 time.sleep(60)
                 continue
             stable = bool(healthy_since and time.monotonic() - healthy_since >= 60)
@@ -284,11 +290,11 @@ def agent(spec):
             action = sd.handle(reply, stable) if sd and future is None else ("wait" if future else "ready")
             if action in ("tryboot", "reboot") or reply.get("reboot") and action == "ready":
                 LOG.info("Rebooting into generation %s", reply["desired"])
-                run(["systemctl", "reboot"] + (["--reboot-argument=0 tryboot"] if action == "tryboot" else []), timeout=30)
+                reboot(action == "tryboot")
                 time.sleep(60)
             if ready and future is None and time.monotonic() >= next_update:
-                future = executor.submit(update_apps, spec)
-                next_update = time.monotonic() + spec["app_update_minutes"] * 60
+                future = executor.submit(update, spec)
+                next_update = time.monotonic() + update_interval
         except Exception:
             LOG.exception("Fleet reconciliation failed; running applications are retained")
         time.sleep(30)

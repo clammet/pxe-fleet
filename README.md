@@ -16,6 +16,10 @@ Each client chooses its storage mode **when first registered**:
   have started, an NFS/controller outage does not stop them. All runtime data and
   updates disappear on reboot; every boot needs the server again.
 
+Pi 2 clients also support [Alpine RAM images](pxe_fleet/DOCS.md#alpine-ram-images-for-pi-2).
+They keep a compressed root in RAM and fetch it over HTTPS during boot. A Fleet
+controller serving only Alpine generations needs no NFS service.
+
 Later edits to `os_storage` are ignored and logged. Existing clients remain in
 NFS mode. There is no storage migration or RAM-to-NFS writeback. RAM mode needs
 space for the complete prepared OS, containers, application data and processes;
@@ -51,6 +55,19 @@ This uses checksum gating rather than guessing major versions from image filenam
 A same-release image refresh with a new hash can therefore trigger a clean build;
 new major Raspberry Pi OS releases also do. APT applications and mutable container
 tags update hourly on clients, using their selected storage mode.
+
+## Client dashboard
+
+Use the optional dashboard to monitor client health and boot generations, and to
+edit Fleet client configuration. See the [dashboard setup](pxe_fleet/DOCS.md#client-dashboard).
+
+## Release publishing
+
+The [ARM64 publish workflow](.github/workflows/publish.yaml) builds and tests
+the controller for stable tags such as `v0.1.0`. It publishes the version tag to
+`ghcr.io/clammet/pxe-fleet` and promotes the highest stable tag to `:latest`.
+Set the repository Actions variable `ENABLE_RELEASE_PUBLISHING` to `true`
+when ready. The job is skipped while the variable is unset.
 
 ## Deploy on Home Stack (MicroOS)
 

@@ -1,5 +1,6 @@
 """Standalone PXE fleet controller and signed client control endpoint."""
 import argparse
+from contextlib import ExitStack
 import fcntl
 import hashlib
 import hmac
@@ -16,11 +17,12 @@ import time
 
 import yaml
 
+from . import alpine, ram
 from .build import Builder
 from .config import architecture, validate
 from .images import discover
 from .state import Store
-from .util import atomic_write, canonical, run, write_json
+from .util import atomic_write, canonical, digest, run, write_json
 
 LOG = logging.getLogger(__name__)
 
@@ -123,7 +125,7 @@ def handler(store, cfg):
                 return
             serial, card_id = match.groups()
             entry = store.state["clients"][serial]
-            if self.client_address[0] != entry["client"]["ip"] or entry["client"].get("os_storage", "nfs") != "ram":
+            if self.client_address[0] != entry["client"]["ip"] or not store.has_ram_client(serial):
                 self.send_error(403)
                 return
             try:
@@ -182,23 +184,30 @@ def handler(store, cfg):
 class Services:
     def __init__(self, store, cfg):
         self.store, self.cfg, self.processes = store, cfg, []
+        self.nfs_started = False
 
     def exports(self, excluded=()):
+        clients = list(self.store.nfs_clients(excluded))
+        if not clients and not self.nfs_started:
+            return
+        starting = self.open_nfs() if not self.nfs_started else None
         pseudo = self.store.path / "nfs"
         pseudo.mkdir(exist_ok=True)
-        for serial in self.store.state["clients"]:
+        for serial, _, roots in clients:
             mappings = [(self.store.path / "appdata" / serial, pseudo / serial / "appdata")]
-            for manifest in (self.store.path / "generations" / serial).glob("*/manifest.json"):
-                generation = manifest.parent.name
-                if generation.startswith(".") or (serial, generation) in excluded:
-                    continue
-                mappings.append((manifest.parent / "root", pseudo / serial / "roots" / generation))
+            for generation, _ in roots:
+                mappings.append((self.store.root(serial, generation), pseudo / serial / "roots" / generation))
             for source, target in mappings:
                 target.mkdir(parents=True, exist_ok=True)
                 if subprocess.run(["mountpoint", "-q", str(target)]).returncode:
                     run(["mount", "--bind", source, target])
         atomic_write(Path("/etc/exports"), self.store.exports(excluded))
         run(["exportfs", "-ra"])
+        if starting:
+            ownership, identity = starting
+            run(["rpc.nfsd", "--host", self.cfg["server_ip"], "--port", "2049", "--no-udp", "--no-nfs-version", "3", "8"])
+            write_json(ownership, identity)
+        self.nfs_started = True
 
     def unmount_generation(self, serial, generation):
         target = self.store.path / "nfs" / serial / "roots" / generation
@@ -210,7 +219,7 @@ class Services:
     def spawn(self, args):
         self.processes.append(subprocess.Popen([str(a) for a in args]))
 
-    def start(self):
+    def open_nfs(self):
         path = Path("/proc/fs/nfsd")
         path.mkdir(exist_ok=True)
         if subprocess.run(["mountpoint", "-q", str(path)]).returncode:
@@ -227,10 +236,10 @@ class Services:
         atomic_write(Path("/etc/nfs.conf"), "[nfsd]\nvers3=n\nvers4=y\nvers4.1=y\nvers4.2=y\nudp=n\n"
                      f"[nfsdcltrack]\nstoragedir={recovery}\n")
         self.spawn(["rpc.mountd", "--foreground", "--no-udp", "--no-tcp", "--no-nfs-version", "2", "--no-nfs-version", "3"])
+        return (ownership, identity) if not threads else None
+
+    def start(self):
         self.exports()
-        if not threads:
-            run(["rpc.nfsd", "--host", self.cfg["server_ip"], "--port", "2049", "--no-udp", "--no-nfs-version", "3", "8"])
-            write_json(ownership, identity)
         tftp = self.store.path / "tftp"
         tftp.mkdir(exist_ok=True)
         self.spawn(["dnsmasq", "--keep-in-foreground", "--conf-file=/dev/null", "--port=0", "--enable-tftp", "--listen-address=" + self.cfg["server_ip"], "--bind-interfaces", "--tftp-root=" + str(tftp), "--log-facility=-", "--user=root"])
@@ -270,14 +279,22 @@ def reconcile(store, cfg, services, builder):
             release = discover(cfg["image" if arch == "arm64" else "image_armhf"], arch)
             if shutil.disk_usage(store.path).free < cfg["min_free_gib"] * 1024 ** 3:
                 raise RuntimeError("Insufficient free space to stage an OS; current generations retained")
-            with builder.base(release, arch) as (base, fingerprint):
+            with builder.base(release, arch) as (base, fingerprint), ExitStack() as builds:
+                userspaces = {}
                 for client in cfg["clients"]:
                     if architecture(client["model"]) != arch:
                         continue
                     try:
                         if shutil.disk_usage(store.path).free < cfg["min_free_gib"] * 1024 ** 3:
                             raise RuntimeError("Insufficient free space for another client generation")
-                        generation = store.stage(cfg, client, base, fingerprint)
+                        if "alpine" in client:
+                            packages = tuple(sorted(set(client["alpine"]["packages"])))
+                            if packages not in userspaces:
+                                userspaces[packages] = builds.enter_context(alpine.userspace(store.path / "cache", packages))
+                            tree, revision = userspaces[packages]
+                            generation = store.stage(cfg, client, base, digest([fingerprint, revision]), alpine_base=tree)
+                        else:
+                            generation = store.stage(cfg, client, base, fingerprint)
                         if generation:
                             # Export before publishing a boot target or requesting reboot.
                             services.exports()
@@ -347,9 +364,13 @@ def main():
         signal.signal(sig, lambda *_: stop.set())
     services = Services(store, cfg)
     server = ThreadingHTTPServer((cfg["server_ip"], cfg["control_port"]), handler(store, cfg))
-    server.daemon_threads = True
-    worker = threading.Thread(target=server.serve_forever, daemon=True)
-    worker.start()
+    servers = [server]
+    if any("alpine" in entry["client"] for entry in store.state["clients"].values()) or (store.path / "ram-https.pem").exists():
+        context, cfg["ram_tls"] = ram.identity(store.path)
+        https_server = ram.Server((cfg["server_ip"], cfg["ram_https_port"]), store, context)
+        servers.append(https_server)
+    for listener in servers:
+        threading.Thread(target=listener.serve_forever, daemon=True).start()
     build_thread = None
     try:
         services.start()
@@ -369,8 +390,9 @@ def main():
                 build_thread.start()
                 next_check = time.monotonic() + cfg["os_check_hours"] * 3600
     finally:
-        server.shutdown()
-        server.server_close()
+        for listener in servers:
+            listener.shutdown()
+            listener.server_close()
         services.close()
 
 

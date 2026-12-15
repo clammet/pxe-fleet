@@ -6,6 +6,17 @@
 
 mountroot()
 {
+    case " $(cat /proc/cmdline) " in
+        *" fleet.image="*)
+            . /bin/fleet-image-root
+            if ! fleet_mount_image; then
+                while :; do
+                    panic "PXE Fleet: RAM image mount failed"
+                done
+            fi
+            return
+            ;;
+    esac
     nfs_top
     modprobe af_packet
     wait_for_udev 10

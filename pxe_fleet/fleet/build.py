@@ -12,7 +12,7 @@ from .util import atomic_write, capture, digest, run, write_json
 
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
 LOG = logging.getLogger(__name__)
-PACKAGES = ("initramfs-tools", "busybox", "nfs-common", "python3", "ca-certificates", "gnupg", "podman", "openssh-server", "util-linux", "e2fsprogs")
+PACKAGES = ("initramfs-tools", "busybox", "nfs-common", "python3", "ca-certificates", "gnupg", "podman", "openssh-server", "util-linux", "e2fsprogs", "curl")
 
 
 def remove_private_tree(path):
@@ -97,6 +97,7 @@ def install_initramfs(root):
         ("fleet-hook", "etc/initramfs-tools/hooks/fleet"),
         ("fleet-nfsmount", "usr/local/lib/fleet-nfsmount"),
         ("fleet-ram-root", "usr/local/lib/fleet-ram-root"),
+        ("fleet-image-root", "usr/local/lib/fleet-image-root"),
     ):
         put(root, target, (ASSETS / source).read_bytes(), 0o755)
     (root / "etc/initramfs-tools/scripts/init-bottom/fleet-overlay").unlink(missing_ok=True)

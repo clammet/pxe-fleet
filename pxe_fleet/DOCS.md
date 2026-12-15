@@ -130,6 +130,60 @@ The old global `overlay_size` and `podman_size` options remain unsupported. This
 RAM mode is a complete RAM root, not the former read-only NFS plus RAM overlay.
 SD format-v2 cards need no manual reflash to select the new boot behavior.
 
+## Alpine RAM images for Pi 2
+
+Add an `alpine` mapping to a Pi 2 with `os_storage: ram`. The controller provisions
+an Alpine ARMv7 minirootfs with APK, OpenRC, the Raspberry Pi v7 kernel and matching
+modules. A per-client application bundle is optional. The existing Raspberry Pi
+OS APT and OCI paths also remain available. See [the client example](../examples/alpine-ram.yaml).
+
+The retry loader fetches the generation's kernel and initramfs over TFTP. The
+initramfs fetches the SquashFS root over HTTPS (TCP 8100 by default, configurable
+with `ram_https_port`), checks its digest and the controller's pinned TLS key,
+and mounts it from tmpfs. The image stays compressed. The SD card retains
+firmware and U-Boot, with the usual inactive-slot tryboot updates when those
+files change. The kernel and initramfs are served over the LAN each time.
+
+Use a trusted boot LAN. The controller authorizes the initial RAM image
+download by the client's reserved IPv4 address, and the pin and digest arrive
+through the existing TFTP boot chain. Private application files are fetched
+separately over pinned HTTPS with the Fleet client token. Back up the controller's
+`ram-https.pem` along with Fleet state. Replacing the TLS identity or moving the
+HTTPS port requires rebuilding and rolling out new boot generations.
+
+| Setting | Value |
+| --- | --- |
+| `alpine.packages` | APK package names installed at build time |
+| `alpine.services` | OpenRC service names started by Fleet after provisioning |
+| `alpine.bundle` | Optional gzip tar archive of regular files under `usr/local` or service files under `etc/init.d`. Use HTTPS `release_url` plus `asset` for a GitHub release, or HTTPS `url` plus pinned `sha256` for a fixed version. |
+| `alpine.appdata` | Optional `name`, `uid`, `gid`, supplemental `groups`, and up to two total `seed` or `sync` files |
+
+For a GitHub bundle, set `release_url` to the repository's Releases API
+`releases/latest` endpoint and `asset` to the exact archive filename. Fleet
+resolves the tagged asset and verifies the SHA-256 published in its metadata
+before staging a generation. An unavailable release or a verification failure
+leaves the current generation in place. The endpoint and archive must be
+reachable without credentials.
+
+Place seed files in `private/<serial>/<name>` in the controller's durable
+storage. The client receives them in its dedicated appdata tmpfs under the same
+application name. Fleet snapshots only the declared sync files, at most 4 KiB
+each, and retries in the background. The latest acknowledged snapshot survives
+reboots. If an existing NFS deployment used the same appdata name and filename,
+its file can seed the initial snapshot. Retained NFS generations stay bootable
+for rollback. Each mode writes its own state once the Alpine snapshot exists.
+Cold boot needs the controller and required seeds. An already running client
+continues to use RAM during a controller outage.
+
+The compressed image limit defaults to 256 MiB (`ram_root_size`), appdata to
+8 MiB (`ram_data_size`), the writable root overlay to 32 MiB, and temporary files
+to 8 MiB. The Alpine profile uses bounded tmpfs mounts, a 128 KiB syslog file
+with one rotated copy, and a 256 KiB kernel log. Fleet builds and deploys a new
+generation when the installed APK versions or image inputs change. The client
+boots with its dependencies installed. An Alpine-only controller serves TFTP
+and HTTPS without starting NFS. If prior NFS generations remain for rollback,
+Fleet continues to serve those generations.
+
 ## APT applications
 
 Each client has an `apt` mapping:
@@ -301,6 +355,44 @@ schema compatibility with application updates. A full backup includes fleet
 configuration, client identity, generated roots, boot files and appdata. Take it
 during a coordinated maintenance window with NFS clients quiesced. The host OS
 snapshot does not capture the persistent state under `/var`.
+
+## Client dashboard
+
+The dashboard runs separately from the controller. From a PXE Fleet checkout
+with Python 3.11 or newer, install the dashboard dependencies in a virtual
+environment and start the demo:
+
+```sh
+python3 -m pip install -r pxe_fleet/fleet/dashboard/requirements.txt
+PYTHONPATH=pxe_fleet python3 -m fleet.dashboard --demo
+```
+
+Open [PXE Fleet](http://127.0.0.1:8080). The demo uses simulated clients and
+discards edits when the process stops.
+
+To monitor and configure your fleet, run the dashboard where it can read
+Fleet's configuration and controller journal. Replace the example paths with
+your configuration file and the `state.json` in the controller's storage directory.
+
+```sh
+PYTHONPATH=pxe_fleet python3 -m fleet.dashboard --config ./fleet.yaml --state ./data/fleet/state.json
+```
+
+- The dashboard listens on loopback, uses port 8080 by default and has no login.
+  Run it under a trusted local account. Use `--port` to change the port.
+- The browser refreshes every 10 seconds. Clients with no reports are waiting.
+  Reports older than two minutes appear offline. The activity view shows changes
+  observed during polling and resets when the dashboard process stops.
+  Omit `--state` to use the editor without monitoring.
+- Add Raspberry Pi OS clients or choose the included Alpine MQTT thermostat
+  profile. Match the IP address to the client's DHCP reservation. Configure the
+  thermostat's private appdata separately. The editor preserves advanced settings,
+  keeps existing serial and storage values fixed, and leaves controller state and
+  client data in place if you remove a client from the config.
+- Saving requires write access to the configuration directory for atomic replacement
+  and permission to preserve the file's owner and group. Restart the controller
+  during a maintenance window to load changes. If Home Stack generates the file,
+  carry the changes back to its source configuration before reprovisioning.
 
 ## Status and manual controls
 

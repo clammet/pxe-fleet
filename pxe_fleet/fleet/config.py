@@ -86,10 +86,10 @@ def target_path(value):
 
 def validate(raw):
     cfg = copy.deepcopy(raw)
-    keys(cfg, "server_ip control_port os_check_hours app_update_minutes boot_timeout_seconds min_free_gib dns ssh_authorized_keys image image_armhf clients", "fleet")
+    keys(cfg, "server_ip control_port ram_https_port os_check_hours app_update_minutes boot_timeout_seconds min_free_gib dns ssh_authorized_keys image image_armhf clients", "fleet")
     cfg["server_ip"] = ipv4(cfg.get("server_ip"))
     for key, default, low, high in (
-        ("control_port", 8099, 1024, 65535), ("os_check_hours", 24, 1, 720),
+        ("control_port", 8099, 1024, 65535), ("ram_https_port", 8100, 1024, 65535), ("os_check_hours", 24, 1, 720),
         ("app_update_minutes", 60, 5, 10080), ("boot_timeout_seconds", 900, 120, 7200),
         ("min_free_gib", 8, 1, 1024),
     ):
@@ -110,10 +110,11 @@ def validate(raw):
         fail("Configure at least one client")
     serials, ips, hosts = set(), set(), set()
     for c in clients:
-        keys(c, "serial ip hostname model boot_options sd_updates os_storage ram_root_size ram_data_size ram_container_size container_storage_gib apt containers", "client")
+        keys(c, "serial ip hostname model boot_options sd_updates os_storage ram_root_size ram_data_size ram_container_size container_storage_gib apt containers alpine", "client")
         if c.setdefault("os_storage", "nfs") not in ("nfs", "ram"):
             fail("os_storage must be nfs or ram")
-        for key, default in (("ram_root_size", "50%"), ("ram_data_size", "10%"), ("ram_container_size", "25%")):
+        root_default, data_default = ("256M", "8M") if "alpine" in c else ("50%", "10%")
+        for key, default in (("ram_root_size", root_default), ("ram_data_size", data_default), ("ram_container_size", "25%")):
             string(c.setdefault(key, default), r"(?:[1-9][0-9]*[MG]|[1-9][0-9]?%)", key)
         c["container_storage_gib"] = integer(c.get("container_storage_gib", 8), 1, 1024, "container_storage_gib")
         if type(c.setdefault("sd_updates", True)) is not bool:
@@ -210,7 +211,57 @@ def validate(raw):
                     integer(vol.get(key, 0), 0, 65534, key)
                 if type(vol.get("read_only", False)) is not bool:
                     fail("read_only must be a boolean")
+        if "alpine" in c:
+            validate_alpine(c)
+    if ("ram_https_port" in raw or any("alpine" in c for c in clients)) and cfg["ram_https_port"] in (cfg["control_port"], 2049):
+        fail("ram_https_port conflicts with the Fleet control or NFS port")
     return cfg
+
+
+def validate_alpine(client):
+    alpine = client["alpine"]
+    keys(alpine, "packages services bundle appdata", "alpine")
+    if client["model"] != "pi2" or client["os_storage"] != "ram":
+        fail("alpine currently requires model pi2 and os_storage ram")
+    if any(client["apt"].values()) or client["containers"]:
+        fail("alpine uses APK packages and OpenRC services")
+    for field, low, high in (("ram_root_size", 32, 384), ("ram_data_size", 1, 32)):
+        size = client[field]
+        if not size.endswith("M"):
+            fail(f"Alpine {field} must specify a size in MiB, for example {low}M")
+        integer(int(size[:-1]), low, high, "Alpine " + field)
+    for key in ("packages", "services"):
+        for value in array(alpine.setdefault(key, []), "alpine." + key):
+            string(value, r"[a-z0-9][a-z0-9+_.-]{0,79}", "alpine." + key)
+    bundle = alpine.setdefault("bundle", None)
+    if bundle is not None:
+        keys(bundle, "url sha256 release_url asset", "alpine.bundle")
+        if "release_url" in bundle or "asset" in bundle:
+            keys(bundle, "release_url asset", "alpine.bundle")
+            https(bundle.get("release_url"))
+            string(bundle.get("asset"), r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}\.tar\.gz", "alpine.bundle.asset")
+        else:
+            keys(bundle, "url sha256", "alpine.bundle")
+            https(bundle.get("url"))
+            bundle["sha256"] = string(bundle.get("sha256"), r"[a-fA-F0-9]{64}", "alpine.bundle.sha256").lower()
+    appdata = alpine.setdefault("appdata", None)
+    if appdata is None:
+        return
+    keys(appdata, "name uid gid groups seed sync", "alpine.appdata")
+    string(appdata.get("name"), r"[a-z0-9][a-z0-9_-]{0,39}", "alpine.appdata.name")
+    for field in ("uid", "gid"):
+        integer(appdata.get(field), 2000, 60000, "alpine.appdata." + field)
+    for group in array(appdata.setdefault("groups", []), "alpine.appdata.groups"):
+        string(group, r"[a-z_][a-z0-9_-]{0,39}", "alpine.appdata group")
+    files = []
+    for key in ("seed", "sync"):
+        files.extend(array(appdata.setdefault(key, []), "alpine.appdata." + key))
+    if len(files) > 2:
+        fail("alpine.appdata supports up to two small seed or sync files")
+    for name in files:
+        string(name, r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", "alpine.appdata file")
+    if len(set(files)) != len(files) or "snapshot.json" in files:
+        fail("alpine.appdata filenames must be unique and use unreserved names")
 
 
 def client_spec(cfg, client):

@@ -1,0 +1,17 @@
+#!/sbin/openrc-run
+
+description="PXE Fleet client and application supervisor"
+supervisor=supervise-daemon
+command=/usr/bin/python3
+command_args=/usr/local/lib/pxe-fleet/alpine_client.py
+respawn_delay=5
+respawn_max=0
+
+depend() {
+    need fleet-ram-log
+    after udev-trigger networking
+}
+
+stop_post() {
+    /usr/bin/python3 /usr/local/lib/pxe-fleet/alpine_client.py stop
+}

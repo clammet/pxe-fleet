@@ -7,6 +7,7 @@ import shutil
 import threading
 import time
 
+from . import alpine, images
 from .build import prepare_client, stage_applications
 from .boot import sd_payload
 from .sdmedia import prepare_updates
@@ -45,10 +46,11 @@ class Store:
                 serial = client["serial"]
                 entry = self.state["clients"].setdefault(serial, {"token": secrets.token_hex(32), "active": None, "previous": None, "pending": None, "failed": [], "last_seen": None})
                 mode = entry.setdefault("os_storage", entry.get("client", client).get("os_storage", "nfs"))
-                if client["os_storage"] != mode:
+                # Explicit Alpine generations boot in RAM. Keep the old storage
+                # registration so a previous Raspberry Pi OS generation can roll back.
+                if "alpine" not in client and client["os_storage"] != mode:
                     LOG.warning("%s: ignoring os_storage=%s; this client was created with os_storage=%s", serial, client["os_storage"], mode)
-                # Normalize the configuration used by staging as well as state.
-                client["os_storage"] = mode
+                    client["os_storage"] = mode
                 # Old roots and data are retained when clients are removed from config.
                 entry["client"] = client
                 (self.path / "appdata" / serial).mkdir(parents=True, exist_ok=True)
@@ -99,9 +101,15 @@ class Store:
                 if desired:
                     self.publish(serial, desired)
 
-    def stage(self, cfg, client, base, fingerprint):
+    def stage(self, cfg, client, base, fingerprint, *, alpine_base=None):
         serial = client["serial"]
+        bundle = client.get("alpine", {}).get("bundle")
+        if bundle and "release_url" in bundle:
+            resolved = alpine.resolve_bundle(bundle)
+            client = {**client, "alpine": {**client["alpine"], "bundle": resolved}}
         spec = client_spec(cfg, client)
+        if "alpine" in client:
+            spec.update(ram_tls=cfg["ram_tls"], ram_https_port=cfg["ram_https_port"])
         generation = digest({"base": fingerprint, "spec": spec})[:24]
         with self.lock:
             entry = self.state["clients"][serial]
@@ -121,19 +129,18 @@ class Store:
         stage.mkdir(parents=True)
         try:
             root = stage / "root"
-            run(["cp", "-a", "--reflink=auto", base, root])
-            prepare_client(root, spec, generation, token, f"/{serial}/appdata")
-            stage_applications(root, spec)
+            if "alpine" in spec:
+                boot = alpine.build_root(root, base, alpine_base, spec, generation, token, self.path / "cache")
+            else:
+                run(["cp", "-a", "--reflink=auto", base, root])
+                prepare_client(root, spec, generation, token, f"/{serial}/appdata")
+                stage_applications(root, spec)
+                boot = root / "boot/firmware"
             write_json(stage / "manifest.json", {"client": client, "generation": generation, "base": fingerprint, "created": time.time()}, 0o644)
-            boot = root / "boot/firmware"
             flavor = kernel_flavor(client["model"])
             shutil.copy2(boot / ("fleet-kernel-" + flavor), boot / "fleet-kernel")
             shutil.copy2(boot / ("fleet-initrd-" + flavor), boot / "fleet-initrd")
-            access = "ro" if spec["os_storage"] == "ram" else "rw"
-            cmdline = (f"console=serial0,115200 console=tty1 root=/dev/nfs boot=fleet "
-                       f"nfsroot={cfg['server_ip']}:{self.nfs_root(serial, generation)},vers=4.1,proto=tcp,{access},hard "
-                       f"ip=dhcp rw rootwait panic=30 fleet.os_storage={spec['os_storage']} "
-                       f"fleet.ram_root_size={spec['ram_root_size']}\n")
+            cmdline = self.root_command_line(stage, spec, generation)
             atomic_write(boot / "cmdline.txt", cmdline)
             sd_payload(boot, client, generation)
             prepare_updates(root, spec)
@@ -148,6 +155,22 @@ class Store:
                 shutil.rmtree(stage)
             raise
         return generation
+
+    def root_command_line(self, stage, spec, generation):
+        args = "console=serial0,115200 console=tty1 boot=fleet ip=dhcp rw rootwait panic=30 "
+        args += f"fleet.os_storage={spec['os_storage']} fleet.ram_root_size={spec['ram_root_size']} "
+        if "alpine" in spec:
+            image = stage / "root.squashfs"
+            run(["mksquashfs", stage / "root", image, "-noappend", "-no-progress", "-comp", "gzip",
+                 "-e", "boot"])
+            if image.stat().st_size > int(spec["ram_root_size"][:-1]) * 1024**2:
+                raise ValueError("Alpine RAM image exceeds ram_root_size")
+            url = f"https://{spec['server_ip']}:{spec['ram_https_port']}/v1/clients/{spec['serial']}/ram/{generation}/root"
+            return (f"{args}root=/dev/ram0 net.ifnames=0 log_buf_len=256K fleet.image={url} fleet.image_sha={images.file_hash(image)} "
+                    f"fleet.image_key={spec['ram_tls']['public_key']} fleet.ram_data_size={spec['ram_data_size']}\n")
+        access = "ro" if spec["os_storage"] == "ram" else "rw"
+        return (f"{args}root=/dev/nfs nfsroot={spec['server_ip']}:{self.nfs_root(spec['serial'], generation)},"
+                f"vers=4.1,proto=tcp,{access},hard\n")
 
     def prepare_boot(self, serial, generation):
         boot = self.root(serial, generation) / "boot/firmware"
@@ -203,9 +226,15 @@ class Store:
                     self._rollback(serial)
             self.save()
             desired = self.desired(serial)
+            sd_update = None
+            if status.get("sd") and desired:
+                # NFS and RAM clients keep the SD trial journal in different
+                # places. Boot with the current slot before changing it across
+                # a storage transition so both sides of tryboot use one journal.
+                if desired == status["generation"] or self.storage_mode(serial, desired) == self.storage_mode(serial, status["generation"]):
+                    sd_update = self.sd_description(serial, desired, status["sd"]["model"])
             return {"desired": desired, "reboot": bool(desired and desired != status["generation"] and not status.get("updating")),
-                    "nonce": status["nonce"], "sd_retry": entry.get("sd_retry", 0),
-                    "sd_update": self.sd_description(serial, desired, status["sd"]["model"]) if status.get("sd") else None}
+                    "nonce": status["nonce"], "sd_retry": entry.get("sd_retry", 0), "sd_update": sd_update}
 
     def expire(self, timeout, now=None):
         now = time.time() if now is None else now
@@ -250,24 +279,46 @@ class Store:
             self.save()
         return candidates
 
+    def storage_mode(self, serial, generation):
+        directory = self.root(serial, generation).parent
+        try:
+            client = json.loads((directory / "manifest.json").read_text())["client"]
+        except FileNotFoundError:
+            return self.state["clients"][serial].get("os_storage", "nfs")
+        return client.get("os_storage", "nfs")
+
+    def has_ram_client(self, serial):
+        entry = self.state["clients"][serial]
+        return (entry["client"].get("os_storage") == "ram" or
+                any(self.storage_mode(serial, generation) == "ram"
+                    for generation in (entry.get("active"), entry.get("previous"), self.desired(serial))
+                    if generation))
+
+    def nfs_clients(self, excluded=()):
+        for serial, entry in sorted(self.state["clients"].items()):
+            roots = []
+            for manifest in sorted((self.path / "generations" / serial).glob("*/manifest.json")):
+                generation = manifest.parent.name
+                if generation.startswith(".") or (serial, generation) in excluded:
+                    continue
+                client = json.loads(manifest.read_text())["client"]
+                if "alpine" not in client:
+                    roots.append((generation, client.get("os_storage", "nfs")))
+            if roots or "alpine" not in entry["client"]:
+                yield serial, entry["client"]["ip"], roots
+
     def exports(self, excluded=()):
         pseudo = self.path / "nfs"
-        ips = sorted({entry["client"]["ip"] for entry in self.state["clients"].values()})
+        clients = list(self.nfs_clients(excluded))
+        if not clients:
+            return ""
+        ips = sorted({ip for _, ip, _ in clients})
         lines = [str(pseudo) + " " + " ".join(f"{ip}(ro,fsid=0,sync,root_squash,no_subtree_check,insecure)" for ip in ips)]
-        for serial, entry in sorted(self.state["clients"].items()):
-            ip = entry["client"]["ip"]
-            roots = self.path / "generations" / serial
-            for manifest in sorted(roots.glob("*/manifest.json")):
-                if manifest.parent.name.startswith("."):
-                    continue
-                if (serial, manifest.parent.name) in excluded:
-                    continue
-                generation = manifest.parent.name
+        for serial, ip, roots in clients:
+            for generation, mode in roots:
                 fsid = int(digest([serial, generation])[:15], 16) + 1
-                # Use the generation's mode, not newly edited desired config:
-                # a running NFS root must stay writable until its client reboots.
-                client = json.loads(manifest.read_text())["client"]
-                access = "ro" if client.get("os_storage", "nfs") == "ram" else "rw"
+                # Earlier NFS generations remain usable for rollback.
+                access = "ro" if mode == "ram" else "rw"
                 lines.append(f"{pseudo / serial / 'roots' / generation} {ip}({access},fsid={fsid},sync,no_subtree_check,no_root_squash,insecure)")
             fsid = int(digest([serial, 'appdata'])[:15], 16) + 1
             lines.append(f"{pseudo / serial / 'appdata'} {ip}(rw,fsid={fsid},sync,no_subtree_check,no_root_squash,insecure)")

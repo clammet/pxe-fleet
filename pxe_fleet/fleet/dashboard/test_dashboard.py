@@ -1,0 +1,121 @@
+"""Exercise file edits and client health with no running controller."""
+
+import json
+from pathlib import Path
+import tempfile
+import time
+import unittest
+
+import yaml
+
+from .config import Config, Conflict
+from .snapshot import Fleet, read_state
+
+CONFIG = """\
+server_ip: 192.0.2.10
+clients:
+  - serial: "000000001234abcd"
+    hostname: kitchen
+    model: pi4
+    ip: 192.0.2.21
+    containers:
+      - name: app
+        image: example.org/app:latest
+        environment:
+          KEY: "container-secret"
+"""
+
+
+class DashboardTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "fleet.yaml"
+        self.path.write_text(CONFIG)
+        self.path.chmod(0o600)
+        self.state = Path(tmp.name) / "state.json"
+        self.state.write_text('{"clients": {}}')
+        self.fleet = Fleet(Config(self.path), lambda _: read_state(self.state))
+        self.version = self.fleet.snapshot()["version"]
+
+    def save(self, fields, action="edit", serial="1234abcd", profile="pi"):
+        return self.fleet.snapshot(dict(version=self.version, action=action, serial=serial,
+                                        profile=profile, fields=fields))
+
+    def test_yaml_edit_preserves_unmanaged_settings_and_full_serial(self):
+        registered = yaml.safe_load(CONFIG)["clients"][0]
+        self.state.write_text(json.dumps({"clients": {"1234abcd": {"client": registered}}}))
+        self.assertFalse(self.fleet.snapshot()["clients"][0]["needs_reload"])
+        saved = self.save({"hostname": "new-host", "boot_options": ["dtparam=i2c_arm=on"]})
+        self.assertTrue(saved["clients"][0]["needs_reload"])
+        expected = yaml.safe_load(CONFIG)
+        expected["clients"][0].update(hostname="new-host", boot_options=["dtparam=i2c_arm=on"])
+        self.assertEqual(yaml.safe_load(self.path.read_text()), expected)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+
+    def test_thermostat_profile_and_removal_keep_home_stack_json(self):
+        config = yaml.safe_load(CONFIG)
+        self.path.write_text(json.dumps(config))
+        self.version = self.fleet.snapshot()["version"]
+        added = self.save({"ip": "192.0.2.22", "hostname": "valve"}, "add", "23456789", "thermostat")
+        self.assertEqual(added["clients"][1]["status"], "waiting")
+        client = json.loads(self.path.read_text())["clients"][1]
+        self.assertEqual((client["model"], client["os_storage"]), ("pi2", "ram"))
+        self.assertEqual(client["alpine"]["appdata"]["seed"], ["config.toml"])
+        self.assertIn("dtoverlay=i2c-sensor,sht4x", client["boot_options"])
+        self.version = added["version"]
+        self.save({}, "remove", "23456789")
+        self.assertEqual(json.loads(self.path.read_text()), config)
+
+    def test_config_conflict_preserves_external_edit(self):
+        new = CONFIG.replace("kitchen", "study")
+        self.path.write_text(new)
+        with self.assertRaises(Conflict):
+            self.save({"hostname": "lounge"})
+        self.assertEqual(self.path.read_text(), new)
+
+    def test_rejected_edits_do_not_change_configuration(self):
+        for fields in ({"ip": "192.0.2.10"}, {"os_storage": "ram"}, {"boot_options": ["kernel=override"]},
+                       {"boot_options": ["gpu_mem=64"]}, {"containers": []}, {"sd_updates": "true"}):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                self.save(fields)
+        with self.assertRaises(ValueError):
+            self.save({}, "remove")
+        with self.assertRaises(ValueError):
+            self.save({"hostname": "other", "ip": "192.0.2.22", "model": "pi4"}, "add", "deadbeef1234ABCD")
+        with self.assertRaises(ValueError):
+            self.save({"hostname": "other", "ip": "192.0.2.22", "ram_data_size": "64M"},
+                      "add", "abcdabcd", "thermostat")
+        self.assertEqual(self.path.read_text(), CONFIG)
+
+    def test_state_projection_health_transitions_and_secrets(self):
+        report = dict(generation="a" * 24, healthy=True, nonce="private-nonce")
+        entry = dict(token="private-token", reported=report, pending=dict(generation="b" * 24),
+                     client=dict(key="private-setting"), last_seen=time.time())
+
+        def refresh():
+            state = json.dumps({"clients": {"1234abcd": entry}})
+            self.state.write_text(state)
+            result = self.fleet.snapshot()
+            self.assertEqual(self.state.read_text(), state)
+            for secret in ("private-token", "private-nonce", "private-setting", "container-secret", "error-details"):
+                self.assertNotIn(secret, json.dumps(result))
+            return result["clients"][0]
+
+        client = refresh()
+        self.assertEqual(client["status"], "online")
+        self.assertEqual(client["reported"], "a" * 24)
+        self.assertEqual(client["pending"], "b" * 24)
+        report["update_error"] = "error-details"
+        self.assertEqual(refresh()["status"], "attention")
+        del report["update_error"]
+        report["healthy"] = False
+        self.assertEqual(refresh()["status"], "attention")
+        entry["last_seen"] -= 121
+        self.assertEqual(refresh()["status"], "offline")
+        self.assertTrue(self.fleet.snapshot()["activity"])
+        self.assertEqual(Fleet(Config(self.path)).snapshot()["clients"][0]["status"], "unknown")
+
+
+if __name__ == "__main__":
+    unittest.main()

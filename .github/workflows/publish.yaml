@@ -1,0 +1,56 @@
+name: Publish PXE Fleet (ARM64)
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions: {}
+
+jobs:
+  publish:
+    # Publishing stays off until explicitly enabled in the repository variables.
+    if: vars.ENABLE_RELEASE_PUBLISHING == 'true'
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: pxe-fleet-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Build the ARM64 controller
+        run: >-
+          docker build --pull --platform linux/arm64
+          --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY"
+          --label "org.opencontainers.image.version=$GITHUB_REF_NAME"
+          --tag pxe-fleet:release pxe_fleet
+      - name: Validate the controller and configuration
+        shell: bash
+        run: |
+          docker run --rm --network none --entrypoint python3 \
+            --volume "$GITHUB_WORKSPACE/tests:/tests:ro" \
+            pxe-fleet:release -m unittest discover -s /tests
+          for example in fleet.yaml alpine-ram.yaml; do
+            docker run --rm --network none -i pxe-fleet:release \
+              python3 -m fleet.server --config /dev/stdin --validate < "examples/$example"
+          done
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Push the version and latest tags
+        shell: bash
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker tag pxe-fleet:release "$image:$GITHUB_REF_NAME"
+          docker push "$image:$GITHUB_REF_NAME"
+          latest=$(git tag --sort=-version:refname | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ && !found { print; found=1 }')
+          if [[ "$GITHUB_REF_NAME" == "$latest" ]]; then
+            docker tag pxe-fleet:release "$image:latest"
+            docker push "$image:latest"
+          fi

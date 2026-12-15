@@ -1,0 +1,10 @@
+#!/sbin/openrc-run
+
+description="Bounded in-memory system log"
+command=/sbin/syslogd
+command_args="-O /run/fleet.log -s 128 -b 1 -D"
+pidfile=/var/run/syslogd.pid
+
+depend() {
+    need devfs
+}

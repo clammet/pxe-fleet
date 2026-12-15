@@ -1,0 +1,25 @@
+clients:
+  - serial: "1234abcd"
+    ip: 192.0.2.21
+    hostname: valve-thermostat
+    model: pi2
+    os_storage: ram
+    ram_root_size: 256M
+    ram_data_size: 8M
+    sd_updates: true
+    boot_options:
+      - dtparam=i2c_arm=on,i2c_arm_baudrate=100000
+      - dtoverlay=i2c-sensor,sht4x
+    alpine:
+      packages: [py3-paho-mqtt, py3-pyserial]
+      services: [pxe-mqtt-thermostat]
+      bundle:
+        release_url: https://api.github.com/repos/clammet/pxe-mqtt-thermostat/releases/latest
+        asset: pxe-mqtt-thermostat-alpine.tar.gz
+      appdata:
+        name: pxe-mqtt-thermostat
+        uid: 2235
+        gid: 2235
+        groups: [dialout]
+        seed: [config.toml]
+        sync: [settings.json]
