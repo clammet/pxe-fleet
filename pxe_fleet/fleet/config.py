@@ -111,7 +111,7 @@ def target_path(value):
     return value
 
 
-def validate_addresses(cfg, clients):
+def validate_addresses(cfg, clients, *, require_client):
     issues = []
 
     def check(convert, *args):
@@ -123,7 +123,7 @@ def validate_addresses(cfg, clients):
 
     server = cfg.get("server_ip")
     cfg["server_ip"] = check(ipv4, server, "server_ip") if server is not None else None
-    if not clients:
+    if require_client and not clients:
         issues.append("Configure at least one client in clients.")
     for index, client in enumerate(clients):
         label = f"clients[{index}]"
@@ -138,11 +138,11 @@ def validate_addresses(cfg, clients):
         raise ConfigError(*issues)
 
 
-def validate(raw):
+def validate(raw, *, require_client=True):
     cfg = copy.deepcopy(raw)
     keys(cfg, "server_ip control_port ram_https_port os_check_hours app_update_minutes boot_timeout_seconds min_free_gib dns ssh_authorized_keys image image_armhf clients", "fleet")
     clients = array(cfg.get("clients", []), "clients")
-    validate_addresses(cfg, clients)
+    validate_addresses(cfg, clients, require_client=require_client)
     for key, default, low, high in (
         ("control_port", 8099, 1024, 65535), ("ram_https_port", 8100, 1024, 65535), ("os_check_hours", 24, 1, 720),
         ("app_update_minutes", 60, 5, 10080), ("boot_timeout_seconds", 900, 120, 7200),

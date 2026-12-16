@@ -94,21 +94,28 @@ class Fleet:
             result = dict(now=now, demo=self.config.path is None, monitoring=monitoring,
                           controller_status=status, startup_error=startup_error, thermostat=self.thermostat)
             if request is not None:
-                if status in ("starting", "paused"):
+                if status == "starting" or (status == "paused" and request["action"] != "add"):
                     raise ValueError("Fleet must be running before the dashboard can save client edits.")
                 entries = self.reports(now) if monitoring else {}
+                if status == "paused" and self.reports is not None:
+                    try:
+                        entries = self.reports(now)
+                    except FileNotFoundError:
+                        # A new controller may not have created a journal yet.
+                        pass
                 self.config.save(request, entries)
             try:
                 _, config, version = self.config.read()
             except ConfigError as error:
                 return dict(result, clients=[], activity=list(self.events), version=None,
-                            server=server, writable=False, config_errors=error.issues)
+                            server=server, writable=False, can_add=False, config_errors=error.issues)
             if request is None:
                 entries = self.reports(now) if monitoring else {}
             clients = [describe(c, entries.get(suffix(c["serial"]), {}), now, monitoring)
-                       for c in config["clients"]]
+                       for c in config.get("clients", [])]
             if status in (None, "running"):
                 self.observe(clients, now)
+            can_add = status != "starting" and self.config.writable()
             return dict(result, clients=clients, version=version, server=server or config.get("server_ip"),
-                        writable=status in (None, "running") and self.config.writable(),
+                        writable=can_add and status != "paused", can_add=can_add,
                         activity=list(self.events), config_errors=[])

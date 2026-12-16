@@ -384,9 +384,12 @@ On deployments that use the local TCP listener instead, set
 loopback addresses. Set `PXE_FLEET_DASHBOARD_ORIGIN` if a trusted forwarding
 service preserves a different browser-facing Host and Origin.
 
-To allow edits, mount the configuration directory writable so the dashboard
-can atomically replace the file. A read-only configuration mount supports
-monitoring. Restart the controller after saving to apply the new configuration.
+To add or edit clients, mount the configuration directory writable so the
+dashboard can atomically replace the file. A read-only mount supports monitoring.
+In **Clients**, choose **Add client**, select a profile, and enter the Pi's
+serial, hostname, and reserved IPv4 address. You can add the first client when
+the configuration has an empty client list.
+Restart the controller after saving to apply the new configuration.
 
 ### Run a standalone dashboard
 

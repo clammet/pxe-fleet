@@ -70,6 +70,48 @@ class DashboardTest(unittest.TestCase):
         self.save({}, "remove", "23456789")
         self.assertEqual(json.loads(self.path.read_text()), config)
 
+    def test_add_pi_preserves_existing_yaml_and_string_identifiers(self):
+        original = "# Fleet settings\n" + CONFIG
+        self.path.write_text(original)
+        self.version = self.fleet.snapshot()["version"]
+        added = self.save({"hostname": "off", "ip": "192.0.2.22", "model": "pi5"},
+                          "add", "0xABCDEF1200000123")
+        client = added["clients"][1]
+        self.assertEqual((client["serial"], client["hostname"], client["status"]),
+                         ("00000123", "off", "waiting"))
+        written = self.path.read_text()
+        self.assertIn("# Fleet settings", written)
+        expected = yaml.safe_load(original)
+        expected["clients"].append(dict(serial="00000123", hostname="off", ip="192.0.2.22", model="pi5"))
+        self.assertEqual(yaml.safe_load(written), expected)
+        self.assertEqual(self.fleet.snapshot()["clients"], added["clients"])
+
+    def test_paused_dashboard_can_add_first_client_with_no_journal(self):
+        self.state.unlink()
+        self.fleet.controller = lambda: ("paused", None, None)
+        for empty in ("", "clients: []\n"):
+            with self.subTest(empty=empty):
+                self.path.write_text("server_ip: 192.0.2.10\n" + empty)
+                snapshot = self.fleet.snapshot()
+                self.assertEqual(snapshot["clients"], [])
+                self.assertTrue(snapshot["can_add"])
+                self.assertFalse(snapshot["writable"])
+                self.version = snapshot["version"]
+                fields = {"hostname": "first-pi", "ip": "192.0.2.22", "model": "pi4"}
+                saved = self.save(fields, "add", "23456789")
+                self.assertEqual(saved["clients"][0]["hostname"], "first-pi")
+                self.assertEqual(yaml.safe_load(self.path.read_text())["clients"], [
+                    {"serial": "23456789", **fields},
+                ])
+
+    def test_paused_dashboard_rejects_serial_already_in_journal(self):
+        self.fleet.controller = lambda: ("paused", None, None)
+        self.state.write_text('{"clients": {"23456789": {}}}')
+        with self.assertRaisesRegex(ValueError, "serial suffix already exists"):
+            self.save({"hostname": "other", "ip": "192.0.2.22", "model": "pi4"},
+                      "add", "abcdef0023456789")
+        self.assertEqual(self.path.read_text(), CONFIG)
+
     def test_config_conflict_preserves_external_edit(self):
         new = CONFIG.replace("kitchen", "study")
         self.path.write_text(new)
@@ -137,6 +179,7 @@ class DashboardTest(unittest.TestCase):
         snapshot = fleet.snapshot()
         self.assertEqual(snapshot["controller_status"], "paused")
         self.assertFalse(snapshot["writable"])
+        self.assertFalse(snapshot["can_add"])
         issues = "\n".join(snapshot["config_errors"])
         for field in ("server_ip", "clients[0].serial", "clients[0].ip"):
             self.assertIn(field, issues)

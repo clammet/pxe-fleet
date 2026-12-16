@@ -61,12 +61,20 @@ function showConfigurationStatus() {
     return item;
   }));
   $("#configuration-errors").hidden = !errors.length;
-  const restart = "Restart Fleet after making corrections.";
-  $("#configuration-action").textContent = paused
-    ? (errors.length ? "Fleet boot services are paused. Correct the Fleet configuration or host network, then restart Fleet."
-                     : "The configuration passes validation. Restart Fleet to start boot services.")
-    : data.controller_status === "running" ? "Fleet is using its last loaded settings. " + restart
-    : "Correct the Fleet configuration file to restore the client view.";
+  const action = $("#configuration-action");
+  if (paused) {
+    let instruction = "Restart Fleet to start boot services.";
+    if (errors.length)
+      instruction = "Correct the Fleet configuration or host network, then restart Fleet.";
+    else if (!data.clients.length)
+      instruction = data.can_add ? "Add your first client, then restart Fleet."
+                                 : "Add a client to the Fleet configuration, then restart Fleet.";
+    action.textContent = "Fleet boot services are paused. " + instruction;
+  } else {
+    action.textContent = data.controller_status === "running"
+      ? "Fleet is using its last loaded settings. Restart Fleet after making corrections."
+      : "Correct the Fleet configuration file to restore the client view.";
+  }
 }
 
 async function sync(change) {
@@ -95,8 +103,8 @@ async function sync(change) {
     const notes = [];
     if (!data.monitoring && !data.controller_status && !data.config_errors?.length)
       notes.push("Configuration only. Connect a controller state file with --state for live health.");
-    if (!data.writable && !data.config_errors?.length && !["paused", "starting"].includes(data.controller_status))
-      notes.push("Read-only configuration. Mount the Fleet configuration directory writable to edit clients.");
+    if (!data.can_add && !data.config_errors?.length && data.controller_status !== "starting")
+      notes.push("Read-only configuration. Mount the Fleet configuration directory writable to add or edit clients.");
     if (change) {
       dialog.close();
       if (change.action === "add") clearFilters();
@@ -151,7 +159,7 @@ function render() {
   });
   $("#title").textContent = activity ? "Activity" : "Client overview";
   document.title = (activity ? "Activity" : "Clients") + " · PXE Fleet";
-  $("#add").hidden = activity || data?.writable === false;
+  $("#add").hidden = activity || data?.can_add === false;
   $("#add").disabled = !data;
   if (!data) return;
   if (data.config_errors?.length) {
@@ -198,7 +206,7 @@ function render() {
   }).join("");
   const result = $("#results");
   const focus = document.activeElement;
-  result.innerHTML = !visible.length ? '<div class="empty">No matching clients.</div>'
+  result.innerHTML = !visible.length ? `<div class="empty">${data.clients.length ? "No matching clients." : "No clients configured."}</div>`
     : view === "grid" ? `<div class="tiles">${grid}</div>`
     : `<table><thead><tr>${header}<th></th></tr></thead><tbody>${rows}</tbody></table>`;
   for (const attr of ["data-sort", "data-open", "data-status"]) {
@@ -354,7 +362,8 @@ $("#help").onclick = () => show("Dashboard help", `
   <h3>Monitoring</h3><p>Fleet reports are checked every 10 seconds. Online clients passed their last health check.
   An unconfirmed health check or update error needs attention. After two minutes without a report a client appears offline.
   Waiting clients have never reported.</p>
-  <h3>Configuration</h3><p>Select a client to inspect its boot generations or edit it. Storage and serial are fixed after creation.
+  <h3>Configuration</h3><p>Choose Add client to register a Pi. Select an existing client to inspect its boot generations or edit it.
+  Storage and serial are fixed after creation.
   Update DHCP reservations separately. Restart the Fleet controller during a maintenance window to apply configuration changes.</p>
   ${data?.demo ? "<p>Demo mode uses simulated reports. Your edits disappear when the dashboard process stops.</p>" : ""}`);
 

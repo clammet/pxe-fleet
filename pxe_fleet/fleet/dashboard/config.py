@@ -12,6 +12,7 @@ import tempfile
 import yaml
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
+from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
 from ..config import parse_config, read_config, validate
 
@@ -50,10 +51,17 @@ def thermostat_profile():
     return yaml.safe_load(TEMPLATE.read_text())["clients"][0]
 
 
+def yaml_hostname(hostname):
+    # PyYAML treats these valid hostnames as booleans when left unquoted.
+    if hostname in ("yes", "no", "on", "off"):
+        return DoubleQuotedScalarString(hostname)
+    return hostname
+
+
 def change(config, request, registered):
     action = request["action"]
     serial = suffix(request["serial"])
-    clients = config["clients"]
+    clients = config.setdefault("clients", [])
     index = next((i for i, c in enumerate(clients) if suffix(c["serial"]) == serial), None)
     if action == "add":
         if index is not None or serial in registered:
@@ -103,17 +111,20 @@ def encode(original, before, after):
     editor.indent(mapping=2, sequence=4, offset=2)
     try:
         doc = editor.load(original)
-        clients = doc["clients"]
+        clients = doc.setdefault("clients", [])
         retained = {suffix(c["serial"]) for c in after["clients"]}
-        for i, old in enumerate(before["clients"]):
+        for i, old in enumerate(before.get("clients", [])):
             if suffix(old["serial"]) not in retained:
                 del clients[i]
                 break
             for key, value in after["clients"][i].items():
                 if old.get(key) != value:
-                    clients[i][key] = value
+                    clients[i][key] = yaml_hostname(value) if key == "hostname" else value
         if len(after["clients"]) > len(clients):
-            clients.append(after["clients"][-1])
+            new = after["clients"][-1].copy()
+            new["serial"] = DoubleQuotedScalarString(new["serial"])
+            new["hostname"] = yaml_hostname(new["hostname"])
+            clients.append(new)
         stream = StringIO()
         editor.dump(doc, stream)
         data = stream.getvalue().encode()
@@ -132,7 +143,7 @@ class Config:
     def read(self):
         data = read_config(self.path) if self.path else self.demo
         config = parse_config(data)
-        validate(config)
+        validate(config, require_client=False)
         return data, config, sha256(data).hexdigest()
 
     def writable(self):
