@@ -63,27 +63,15 @@ edit Fleet client configuration. See the [dashboard setup](pxe_fleet/DOCS.md#cli
 
 ## Release publishing
 
-The [ARM64 publish workflow](.github/workflows/publish.yaml) builds and tests
-the controller for stable tags such as `v0.6.0`. It publishes the version tag to
-`ghcr.io/clammet/pxe-fleet`, promotes the highest stable tag to `:latest`, and
-publishes a GitHub Release after the image push succeeds.
+Each push to `main` queues the [ARM64 publish workflow](.github/workflows/publish.yaml).
+It increments the patch version (for example, `v0.6.1` after `v0.6.0`) and builds
+and tests the controller. After validation, it tags the pushed commit, publishes
+the versioned image to `ghcr.io/clammet/pxe-fleet`, and creates a GitHub Release.
+The `:latest` image follows the newest released commit on `main`.
 
-1. Enable GitHub Actions under **Settings → Actions → General**. Confirm
-   **Validate PXE Fleet** passes on the commit you plan to tag. You can also
-   run it from the Actions tab.
-2. Set the repository variable `ENABLE_RELEASE_PUBLISHING` to `true` under
-   **Settings → Secrets and variables → Actions → Variables**.
-3. Push a stable tag that points to the tested commit with the publishing
-   workflow. Run these commands from that commit to publish `v0.6.0`.
-
-   ```sh
-   git tag -a v0.6.0 -m "PXE Fleet v0.6.0"
-   git push origin v0.6.0
-   ```
-
-4. Check the release and `ghcr.io/clammet/pxe-fleet:v0.6.0`. A new GHCR
-   package starts private. To allow anonymous pulls, make it public in the
-   package settings. [GitHub Container registry documentation](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
+Check the workflow under **Actions** and the published version under **Releases**.
+To allow anonymous pulls of a new GHCR package, make it public in the package
+settings. [GitHub Container registry documentation](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
 
 For manual testing from an untagged commit, use the local Podman build below.
 Build per-device SD cards with the [local boot media scripts](boot-media/README.md)
