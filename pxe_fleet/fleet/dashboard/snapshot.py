@@ -5,6 +5,7 @@ import json
 from threading import Lock
 import time
 
+from ..config import ConfigError
 from .config import FIELDS, client_view, suffix, thermostat_profile
 
 STALE_SECONDS = 120
@@ -49,9 +50,10 @@ def describe(client, entry, now, monitoring):
 
 
 class Fleet:
-    def __init__(self, config, reports=None):
+    def __init__(self, config, reports=None, controller=None):
         self.config = config
         self.reports = reports
+        self.controller = controller
         self.lock = Lock()
         self.events = deque(maxlen=200)
         self.previous = None
@@ -87,14 +89,26 @@ class Fleet:
     def snapshot(self, request=None):
         with self.lock:
             now = time.time()
-            entries = self.reports(now) if self.reports else {}
+            status, server, startup_error = self.controller() if self.controller else (None, None, None)
+            monitoring = self.reports is not None and status in (None, "running")
+            result = dict(now=now, demo=self.config.path is None, monitoring=monitoring,
+                          controller_status=status, startup_error=startup_error, thermostat=self.thermostat)
             if request is not None:
+                if status in ("starting", "paused"):
+                    raise ValueError("Fleet must be running before the dashboard can save client edits.")
+                entries = self.reports(now) if monitoring else {}
                 self.config.save(request, entries)
-            _, config, version = self.config.read()
-            clients = [describe(c, entries.get(suffix(c["serial"]), {}), now, bool(self.reports))
+            try:
+                _, config, version = self.config.read()
+            except ConfigError as error:
+                return dict(result, clients=[], activity=list(self.events), version=None,
+                            server=server, writable=False, config_errors=error.issues)
+            if request is None:
+                entries = self.reports(now) if monitoring else {}
+            clients = [describe(c, entries.get(suffix(c["serial"]), {}), now, monitoring)
                        for c in config["clients"]]
-            self.observe(clients, now)
-            return dict(clients=clients, version=version, server=config.get("server_ip"),
-                        demo=self.config.path is None, monitoring=bool(self.reports),
-                        writable=self.config.writable(),
-                        now=now, activity=list(self.events), thermostat=self.thermostat)
+            if status in (None, "running"):
+                self.observe(clients, now)
+            return dict(result, clients=clients, version=version, server=server or config.get("server_ip"),
+                        writable=status in (None, "running") and self.config.writable(),
+                        activity=list(self.events), config_errors=[])

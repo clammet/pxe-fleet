@@ -13,7 +13,7 @@ import yaml
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
-from ..config import ConfigError, validate
+from ..config import parse_config, read_config, validate
 
 TEMPLATE = Path(__file__).with_name("thermostat.yaml")
 FIELDS = {"hostname", "ip", "model", "sd_updates", "boot_options", "os_storage",
@@ -130,12 +130,9 @@ class Config:
         self.demo = demo
 
     def read(self):
-        data = self.path.read_bytes() if self.path else self.demo
-        config = yaml.safe_load(data)
-        try:
-            validate(config)
-        except ConfigError as exc:
-            raise ValueError("The configuration did not pass Fleet validation. Check it with fleet.server --validate.") from exc
+        data = read_config(self.path) if self.path else self.demo
+        config = parse_config(data)
+        validate(config)
         return data, config, sha256(data).hexdigest()
 
     def writable(self):

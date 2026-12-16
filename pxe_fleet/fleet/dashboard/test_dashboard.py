@@ -127,6 +127,31 @@ class DashboardTest(unittest.TestCase):
                       "add", "abcdabcd", "thermostat")
         self.assertEqual(self.path.read_text(), CONFIG)
 
+    def test_paused_dashboard_diagnoses_config_without_reading_controller_state(self):
+        config = yaml.safe_load(CONFIG)
+        config["server_ip"] = "private-invalid-value"
+        config["clients"][0].update(serial=None, ip=None)
+        self.path.write_text(json.dumps(config))
+        fleet = Fleet(Config(self.path), lambda _: self.fail("Read state while paused"),
+                      lambda: ("paused", None, None))
+        snapshot = fleet.snapshot()
+        self.assertEqual(snapshot["controller_status"], "paused")
+        self.assertFalse(snapshot["writable"])
+        issues = "\n".join(snapshot["config_errors"])
+        for field in ("server_ip", "clients[0].serial", "clients[0].ip"):
+            self.assertIn(field, issues)
+        for private in ("private-invalid-value", "container-secret"):
+            self.assertNotIn(private, json.dumps(snapshot))
+
+        self.path.write_text('secret: "private-value\n')
+        issue, = fleet.snapshot()["config_errors"]
+        self.assertIn("Invalid YAML at line", issue)
+        self.assertNotIn("private-value", issue)
+
+        self.path.write_text(CONFIG)
+        self.assertEqual(fleet.snapshot()["config_errors"], [])
+        self.assertFalse(fleet.snapshot()["monitoring"])
+
     def test_state_projection_health_transitions_and_secrets(self):
         report = dict(generation="a" * 24, healthy=True, nonce="private-nonce")
         entry = dict(token="private-token", reported=report, pending=dict(generation="b" * 24),

@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from fleet.config import ConfigError, validate, client_spec
 from fleet.images import partitions, fetch_verified
+from fleet.server import resolve_server_ip
 from fleet.state import Store
 from fleet.util import write_json
 
@@ -19,6 +20,27 @@ def config():
 
 
 class ConfigTests(unittest.TestCase):
+    def test_automatic_server_ip_requires_one_routed_host_address(self):
+        settings = {"clients": [
+            {"serial": "1234abcd", "ip": "192.0.2.21", "hostname": "one", "model": "pi4"},
+            {"serial": "2345abcd", "ip": "192.0.2.22", "hostname": "two", "model": "pi4"},
+        ]}
+        cfg = validate(settings)
+        self.assertIsNone(cfg["server_ip"])
+        self.assertNotIn("dns", cfg)
+        with patch("fleet.server.socket.socket") as socket:
+            route = socket.return_value.__enter__.return_value
+            route.getsockname.return_value = ("192.0.2.10", 9000)
+            self.assertEqual(resolve_server_ip(cfg), "192.0.2.10")
+            self.assertEqual([call.args[0][0] for call in route.connect.call_args_list], ["192.0.2.21", "192.0.2.22"])
+            route.getsockname.side_effect = [("192.0.2.10", 9000), ("192.0.2.11", 9000)]
+            with self.assertRaisesRegex(ConfigError, "different host IPv4 addresses"):
+                resolve_server_ip(cfg)
+            route.connect.side_effect = OSError()
+            with self.assertRaisesRegex(ConfigError, r"No IPv4 route to clients\[0\]\.ip"):
+                resolve_server_ip(cfg)
+            self.assertEqual(resolve_server_ip(validate({**settings, "server_ip": "192.0.2.12"})), "192.0.2.12")
+
     def test_sd_options_require_valid_boolean_and_reserved_memory(self):
         cfg = config()
         client = cfg["clients"][0]

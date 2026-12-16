@@ -5,9 +5,33 @@ from pathlib import PurePosixPath
 import re
 from urllib.parse import urlparse
 
-
 class ConfigError(ValueError):
-    pass
+    def __init__(self, *issues):
+        self.issues = issues
+        super().__init__("\n".join(issues))
+
+
+def read_config(path):
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        raise ConfigError("The Fleet configuration file is missing.") from None
+    except OSError:
+        raise ConfigError("Cannot read the Fleet configuration file. Check its permissions and mount.") from None
+
+
+def parse_config(data):
+    import yaml
+
+    try:
+        return yaml.safe_load(data)
+    except yaml.MarkedYAMLError as error:
+        mark = error.problem_mark
+        if mark is not None:
+            raise ConfigError(f"Invalid YAML at line {mark.line + 1}, column {mark.column + 1}.") from None
+        raise ConfigError("The Fleet configuration is not valid YAML.") from None
+    except yaml.YAMLError:
+        raise ConfigError("The Fleet configuration is not valid YAML.") from None
 
 
 def architecture(model):
@@ -27,12 +51,12 @@ def keys(value, allowed, label):
         fail(f"{label} must be a mapping")
     unknown = set(value) - set(allowed.split())
     if unknown:
-        fail(f"Unknown {label} keys: {', '.join(sorted(unknown))}")
+        fail(f"Remove unsupported settings from {label}.")
 
 
 def string(value, pattern, label):
     if not isinstance(value, str) or not re.fullmatch(pattern, value):
-        fail(f"Invalid {label}: {value!r}")
+        fail(f"Invalid {label}.")
     return value
 
 
@@ -52,18 +76,21 @@ def array(value, label):
     return value
 
 
-def ipv4(value):
+def ipv4(value, label="address"):
     if not isinstance(value, str):
-        fail("IPv4 addresses must be strings")
+        fail(f"{label} must be an IPv4 address.")
     try:
         return str(ipaddress.IPv4Address(value))
     except (ValueError, TypeError):
-        fail(f"Invalid IPv4 address: {value!r}")
+        fail(f"{label} must be an IPv4 address.")
 
 
 def https(value):
     line(value, "HTTPS URL")
-    parsed = urlparse(value)
+    try:
+        parsed = urlparse(value)
+    except ValueError:
+        fail("Invalid HTTPS URL.")
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
         fail("Repository and image URLs must use HTTPS without embedded credentials")
     return value
@@ -84,19 +111,50 @@ def target_path(value):
     return value
 
 
+def validate_addresses(cfg, clients):
+    issues = []
+
+    def check(convert, *args):
+        try:
+            return convert(*args)
+        except ConfigError as error:
+            issues.extend(error.issues)
+            return None
+
+    server = cfg.get("server_ip")
+    cfg["server_ip"] = check(ipv4, server, "server_ip") if server is not None else None
+    if not clients:
+        issues.append("Configure at least one client in clients.")
+    for index, client in enumerate(clients):
+        label = f"clients[{index}]"
+        if not isinstance(client, dict):
+            issues.append(f"{label} must be a mapping.")
+            continue
+        serial = check(string, client.get("serial"), r"(?:0x)?[a-fA-F0-9]{8,16}", label + ".serial (use 8–16 hex digits)")
+        if serial is not None:
+            client["serial"] = serial.lower()[-8:]
+        client["ip"] = check(ipv4, client.get("ip"), label + ".ip")
+    if issues:
+        raise ConfigError(*issues)
+
+
 def validate(raw):
     cfg = copy.deepcopy(raw)
     keys(cfg, "server_ip control_port ram_https_port os_check_hours app_update_minutes boot_timeout_seconds min_free_gib dns ssh_authorized_keys image image_armhf clients", "fleet")
-    cfg["server_ip"] = ipv4(cfg.get("server_ip"))
+    clients = array(cfg.get("clients", []), "clients")
+    validate_addresses(cfg, clients)
     for key, default, low, high in (
         ("control_port", 8099, 1024, 65535), ("ram_https_port", 8100, 1024, 65535), ("os_check_hours", 24, 1, 720),
         ("app_update_minutes", 60, 5, 10080), ("boot_timeout_seconds", 900, 120, 7200),
         ("min_free_gib", 8, 1, 1024),
     ):
         cfg[key] = integer(cfg.get(key, default), low, high, key)
-    cfg["dns"] = [ipv4(v) for v in array(cfg.get("dns", [cfg["server_ip"]]), "dns")]
-    if not cfg["dns"]:
-        fail("At least one DNS server is required")
+    if "dns" in cfg:
+        cfg["dns"] = [ipv4(v, "dns entry") for v in array(cfg["dns"], "dns")]
+        if not cfg["dns"]:
+            fail("At least one DNS server is required")
+    elif cfg["server_ip"] is not None:
+        cfg["dns"] = [cfg["server_ip"]]
     cfg["ssh_authorized_keys"] = [line(v, "SSH public key") for v in array(cfg.get("ssh_authorized_keys", []), "ssh_authorized_keys")]
     for field in ("image", "image_armhf"):
         image = cfg.setdefault(field, {})
@@ -105,9 +163,6 @@ def validate(raw):
             https(image.get("url"))
             string(image.get("sha256"), r"[a-fA-F0-9]{64}", field + ".sha256")
             image["sha256"] = image["sha256"].lower()
-    clients = array(cfg.get("clients"), "clients")
-    if not clients:
-        fail("Configure at least one client")
     serials, ips, hosts = set(), set(), set()
     for c in clients:
         keys(c, "serial ip hostname model boot_options sd_updates os_storage ram_root_size ram_data_size ram_container_size container_storage_gib apt containers alpine", "client")
@@ -119,9 +174,7 @@ def validate(raw):
         c["container_storage_gib"] = integer(c.get("container_storage_gib", 8), 1, 1024, "container_storage_gib")
         if type(c.setdefault("sd_updates", True)) is not bool:
             fail("sd_updates must be a boolean")
-        serial = string(c.get("serial"), r"(?:0x)?[a-fA-F0-9]{8,16}", "serial").lower().removeprefix("0x")[-8:]
-        c["serial"] = serial
-        c["ip"] = ipv4(c.get("ip"))
+        serial = c["serial"]
         string(c.get("hostname"), r"[a-z][a-z0-9-]{0,62}", "hostname")
         if c.get("model") not in ("pi1", "pi2", "pi3", "pi4", "pi5"):
             fail("model must be pi1, pi2, pi3, pi4 or pi5")

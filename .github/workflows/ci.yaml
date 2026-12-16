@@ -58,11 +58,15 @@ jobs:
           for attempt in range(40):
               try:
                   state = request("GET")
-                  break
               except OSError:
                   if attempt == 39:
                       raise
-                  time.sleep(0.25)
+              else:
+                  if state["controller_status"] == "running":
+                      break
+              time.sleep(0.25)
+          else:
+              raise AssertionError("Fleet did not start")
 
           assert state["monitoring"] and state["writable"]
           client, = state["clients"]

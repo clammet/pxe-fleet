@@ -101,8 +101,9 @@ QEMU binfmt interpreters only for clients that need cross-architecture builds.
 Use an ARM64 or x86-64 Linux host with kernel NFS server support. [Podman Quadlet documentation](https://docs.podman.io/en/stable/markdown/podman-systemd.unit.5.html)
 
 On the MicroOS host, from the PXE Fleet checkout, build the image and install the
-unit and a private copy of the example configuration. Set `server_ip` to the
-host's fixed LAN IPv4 address and enter your real client IPs, serials, and DNS.
+unit and a private copy of the example configuration. Enter your real client
+IPs, serials, and DNS. Omit `server_ip` to use the host address selected by the
+routes to the clients, or set it to the host's reserved LAN IPv4 address.
 
 ```sh
 sudo podman build -t localhost/pxe-fleet:local pxe_fleet

@@ -53,7 +53,7 @@ not a secure-boot system. Root exports are restricted to each reserved address.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `server_ip` | Required | PXE host's fixed IPv4 LAN address |
+| `server_ip` | Automatic | Host LAN IPv4 address advertised to clients. Omit it or use `null` to select the source address of the routes to the clients. Set it explicitly if those routes use different host addresses. |
 | `dns` | Server address | DNS resolver addresses; normally your router |
 | `os_check_hours` | 24 | Rebuild/check interval for OS updates |
 | `app_update_minutes` | 60 | Client APT/Podman update interval |
@@ -362,6 +362,12 @@ The container starts the dashboard with the controller. It shares the
 controller's config file and reads the live journal from its storage directory.
 By default it listens on `127.0.0.1:8110` in the container's network namespace.
 With host networking, that is the host's loopback address.
+
+If the controller cannot read or validate its configuration, or cannot bind a
+configured address or port, its dashboard remains available and lists the
+problems. Correct the Fleet configuration or host networking, then restart the
+controller to start boot services. `fleet.server --validate` checks the file
+without resolving routes and returns exit status 78 for configuration errors.
 
 For network access, use an authenticated host gateway. Set
 `PXE_FLEET_DASHBOARD_SOCKET` to a socket path inside a private, shared directory

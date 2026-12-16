@@ -137,20 +137,20 @@ class DashboardSocket(ThreadingMixIn, UnixStreamServer):
             self.bound_path.unlink(missing_ok=True)
 
 
-def container_server(config, storage):
+def container_server(config, storage, controller):
     socket_path = os.environ.get("PXE_FLEET_DASHBOARD_SOCKET")
     bind = os.environ.get("PXE_FLEET_DASHBOARD_BIND", "127.0.0.1")
+    if not socket_path and bind == "off":
+        return None
+    fleet = Fleet(Config(config), lambda _: read_state(storage / "state.json"), controller)
     if socket_path:
         server = DashboardSocket(socket_path, Handler)
-        server.fleet = Fleet(Config(config), lambda _: read_state(storage / "state.json"))
+        server.fleet = fleet
         print("PXE Fleet dashboard listening on its Unix socket", flush=True)
         return server
-    if bind == "off":
-        return None
     port = int(os.environ.get("PXE_FLEET_DASHBOARD_PORT", CONTAINER_PORT))
     if not 1 <= port <= 65535:
         raise ValueError("PXE_FLEET_DASHBOARD_PORT must be between 1 and 65535.")
-    fleet = Fleet(Config(config), lambda _: read_state(storage / "state.json"))
     return make_server(fleet, bind, port, os.environ.get("PXE_FLEET_DASHBOARD_ORIGIN"))
 
 

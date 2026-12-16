@@ -1,25 +1,26 @@
 """Standalone PXE fleet controller and signed client control endpoint."""
 import argparse
 from contextlib import ExitStack
+import errno
 import fcntl
 import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import threading
 import time
 
-import yaml
-
 from . import alpine, ram
 from .build import Builder
-from .config import architecture, validate
+from .config import ConfigError, architecture, parse_config, read_config, validate
 from .images import discover
 from .state import Store
 from .util import atomic_write, canonical, digest, run, write_json
@@ -337,54 +338,65 @@ def requests(store):
     return check
 
 
-def main():
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--config", type=Path, required=True, help="Fleet configuration YAML")
-    parser.add_argument("--storage", type=Path, default=Path("/data/fleet"))
-    parser.add_argument("--validate", action="store_true")
-    parser.add_argument("--dashboard", action="store_true", help="Start the container dashboard")
-    args = parser.parse_args()
+def resolve_server_ip(cfg):
+    if cfg["server_ip"] is not None:
+        return cfg["server_ip"]
+    sources = set()
+    for index, client in enumerate(cfg["clients"]):
+        try:
+            # A UDP connect selects a local address without sending any data.
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+                route.connect((client["ip"], cfg["control_port"]))
+                sources.add(route.getsockname()[0])
+        except OSError:
+            raise ConfigError(f"No IPv4 route to clients[{index}].ip. Check the host network and client address.") from None
+    if len(sources) != 1:
+        raise ConfigError("Client routes use different host IPv4 addresses. Set server_ip to an address all clients can reach.")
+    server_ip = sources.pop()
+    if any(client["ip"] == server_ip for client in cfg["clients"]):
+        raise ConfigError("A client IP matches the selected host address. Give the client a separate address.")
+    return server_ip
+
+
+def listen(factory, cfg, port, *args):
     try:
-        cfg = validate(yaml.safe_load(args.config.read_text()))
-    except (OSError, ValueError, yaml.YAMLError) as error:
-        parser.error(f"{args.config}: {error}")
-    if args.validate:
-        print("Configuration is valid")
-        return
-    if not args.storage.is_absolute() or re.search(r"[^a-zA-Z0-9_./-]", str(args.storage)):
-        raise ValueError("Storage must be an absolute path without whitespace or special characters")
-    store = Store(args.storage)
-    lock = (store.path / "controller.lock").open("w")
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    Builder(store.path).clean_stale()
-    store.register(cfg)
-    store.recover()
-    stop = threading.Event()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda *_: stop.set())
-    services = Services(store, cfg)
+        return factory((cfg["server_ip"], cfg[port]), *args)
+    except OSError as error:
+        if error.errno == errno.EADDRNOTAVAIL:
+            raise ConfigError(f"server_ip {cfg['server_ip']} is not assigned to this host.") from None
+        if error.errno == errno.EADDRINUSE:
+            raise ConfigError(f"{port} {cfg[port]} is already in use on {cfg['server_ip']}.") from None
+        raise
+
+
+def serve(listener, stack):
+    threading.Thread(target=listener.serve_forever, daemon=True).start()
+    stack.callback(listener.shutdown)
+
+
+def run_controller(cfg, storage, stop, ready):
     with ExitStack() as listeners:
+        store = Store(storage)
+        lock = listeners.enter_context((store.path / "controller.lock").open("a"))
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        services = Services(store, cfg)
         listeners.callback(services.close)
-        control = ThreadingHTTPServer((cfg["server_ip"], cfg["control_port"]), handler(store, cfg))
-        servers = [listeners.enter_context(control)]
-        if any("alpine" in entry["client"] for entry in store.state["clients"].values()) or (store.path / "ram-https.pem").exists():
+        control = listeners.enter_context(listen(ThreadingHTTPServer, cfg, "control_port", handler(store, cfg)))
+        clients = {serial: entry.get("client", {}) for serial, entry in store.state["clients"].items()}
+        clients.update((client["serial"], client) for client in cfg["clients"])
+        https_server = None
+        if any("alpine" in client for client in clients.values()) or (store.path / "ram-https.pem").exists():
             context, cfg["ram_tls"] = ram.identity(store.path)
-            https_server = ram.Server((cfg["server_ip"], cfg["ram_https_port"]), store, context)
-            servers.append(listeners.enter_context(https_server))
-        if args.dashboard:
-            from .dashboard.__main__ import container_server
-            try:
-                dashboard = container_server(args.config, args.storage)
-            except (ValueError, OSError) as exc:
-                parser.error(f"Cannot start dashboard: {exc}")
-            if dashboard is not None:
-                servers.append(listeners.enter_context(dashboard))
-        for listener in servers:
-            threading.Thread(target=listener.serve_forever, daemon=True).start()
-            listeners.callback(listener.shutdown)
+            https_server = listeners.enter_context(listen(ram.Server, cfg, "ram_https_port", store, context))
+        Builder(store.path).clean_stale()
+        store.register(cfg)
+        store.recover()
+        for listener in (control, https_server):
+            if listener is not None:
+                serve(listener, listeners)
         build_thread = None
         services.start()
+        ready()
         next_check = 0
         while not stop.wait(2):
             services.check()
@@ -400,6 +412,63 @@ def main():
                 build_thread = threading.Thread(target=build, daemon=True)
                 build_thread.start()
                 next_check = time.monotonic() + cfg["os_check_hours"] * 3600
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", type=Path, required=True, help="Fleet configuration YAML")
+    parser.add_argument("--storage", type=Path, default=Path("/data/fleet"))
+    checks = parser.add_mutually_exclusive_group()
+    checks.add_argument("--validate", action="store_true", help="Validate configuration without using the host network")
+    checks.add_argument("--resolve-server-ip", action="store_true", help="Print the configured or routed Fleet IPv4 address")
+    parser.add_argument("--dashboard", action="store_true", help="Start the container dashboard")
+    args = parser.parse_args()
+
+    def load_config():
+        return validate(parse_config(read_config(args.config)))
+
+    if args.validate or args.resolve_server_ip:
+        try:
+            cfg = load_config()
+            print(resolve_server_ip(cfg) if args.resolve_server_ip else "Configuration is valid")
+        except ConfigError as error:
+            parser.exit(os.EX_CONFIG, f"{args.config}: {error}\n")
+        return
+    if not args.storage.is_absolute() or re.search(r"[^a-zA-Z0-9_./-]", str(args.storage)):
+        raise ValueError("Storage must be an absolute path without whitespace or special characters")
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
+
+    status = ("starting", None, None)
+
+    def ready():
+        nonlocal status
+        status = ("running", cfg["server_ip"], None)
+
+    with ExitStack() as listeners:
+        dashboard = None
+        if args.dashboard:
+            from .dashboard.__main__ import container_server
+            try:
+                dashboard = container_server(args.config, args.storage, lambda: status)
+            except (ValueError, OSError) as error:
+                parser.error(f"Cannot start dashboard: {error}")
+            if dashboard is not None:
+                serve(listeners.enter_context(dashboard), listeners)
+        cfg = None
+        try:
+            cfg = load_config()
+            cfg["server_ip"] = resolve_server_ip(cfg)
+            cfg.setdefault("dns", [cfg["server_ip"]])
+            run_controller(cfg, args.storage, stop, ready)
+        except ConfigError as error:
+            if dashboard is None:
+                parser.exit(os.EX_CONFIG, f"{args.config}: {error}\n")
+            status = ("paused", cfg["server_ip"] if cfg else None, str(error) if cfg else None)
+            LOG.error("Fleet paused: %s", error)
+            stop.wait()
 
 
 if __name__ == "__main__":

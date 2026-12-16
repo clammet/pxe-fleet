@@ -50,6 +50,25 @@ function toast(message) {
   timer = setTimeout(() => $("#toast").hidden = true, 5500);
 }
 
+function showConfigurationStatus() {
+  const errors = [...(data.config_errors || [])];
+  if (data.startup_error) errors.push(data.startup_error);
+  const paused = data.controller_status === "paused";
+  $("#configuration").hidden = !errors.length && !paused;
+  $("#configuration-errors").replaceChildren(...errors.map(message => {
+    const item = document.createElement("li");
+    item.textContent = message;
+    return item;
+  }));
+  $("#configuration-errors").hidden = !errors.length;
+  const restart = "Restart Fleet after making corrections.";
+  $("#configuration-action").textContent = paused
+    ? (errors.length ? "Fleet boot services are paused. Correct the Fleet configuration or host network, then restart Fleet."
+                     : "The configuration passes validation. Restart Fleet to start boot services.")
+    : data.controller_status === "running" ? "Fleet is using its last loaded settings. " + restart
+    : "Correct the Fleet configuration file to restore the client view.";
+}
+
 async function sync(change) {
   if (busy && !change) return;
   // A background refresh must never replace a newer save response.
@@ -72,9 +91,12 @@ async function sync(change) {
     $("#error").hidden = true;
     $("#demo").hidden = !data.demo;
     $("#server").innerHTML = icon("server") + escapeHTML(data.server || "Local config");
+    showConfigurationStatus();
     const notes = [];
-    if (!data.monitoring) notes.push("Configuration only. Connect a controller state file with --state for live health.");
-    if (!data.writable) notes.push("Read-only configuration. Mount the Fleet configuration directory writable to edit clients.");
+    if (!data.monitoring && !data.controller_status && !data.config_errors?.length)
+      notes.push("Configuration only. Connect a controller state file with --state for live health.");
+    if (!data.writable && !data.config_errors?.length && !["paused", "starting"].includes(data.controller_status))
+      notes.push("Read-only configuration. Mount the Fleet configuration directory writable to edit clients.");
     if (change) {
       dialog.close();
       if (change.action === "add") clearFilters();
@@ -132,6 +154,11 @@ function render() {
   $("#add").hidden = activity || data?.writable === false;
   $("#add").disabled = !data;
   if (!data) return;
+  if (data.config_errors?.length) {
+    $("#activity").hidden = true;
+    $("#clients").hidden = true;
+    return;
+  }
   $("#activity").hidden = !activity;
   $("#clients").hidden = activity;
   if (activity) {
