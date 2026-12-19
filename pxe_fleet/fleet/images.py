@@ -105,4 +105,10 @@ def extract(image, root, scratch):
             run(["mount", "-t", fs, "-o", "ro,noload" if fs == "ext4" else "ro", loop, mount])
             stack.callback(run, ["umount", mount])
             target.mkdir(parents=True, exist_ok=True)
-            run(["rsync", "-aHAX", "--numeric-ids", f"{mount}/", f"{target}/"])
+            # SELinux labels belong to the controller host, not the client image.
+            # Preserve other xattrs, including Linux file capabilities.
+            run([
+                "rsync", "-aHAX", "--numeric-ids",
+                "--filter=-x security.selinux",
+                f"{mount}/", f"{target}/",
+            ])
