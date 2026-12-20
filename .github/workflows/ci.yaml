@@ -70,7 +70,8 @@ jobs:
 
           assert state["monitoring"] and state["writable"]
           client, = state["clients"]
-          assert client["status"] == "waiting"
+          assert client["status"] == "attention"
+          assert client["thermostat_revision"] == "missing"
           with socket.create_connection(("127.0.0.1", 8099), timeout=2):
               pass
           edit = dict(action="edit", serial=client["serial"], version=state["version"],
@@ -86,6 +87,12 @@ jobs:
                   time.sleep(0.25)
               raise AssertionError("Client change was not applied")
 
+          toml = ('device_id="valve"\nname="Valve"\ntimezone="UTC"\n'
+                  'serial_device="ttyACM0"\n[mqtt]\nhost="broker"\n')
+          provisioned = apply(dict(action="thermostat", serial=client["serial"], version=state["version"],
+                                   revision=client["thermostat_revision"], toml=toml))
+          assert provisioned["clients"][0]["status"] == "waiting"
+          assert provisioned["version"] == state["version"]
           edited = apply(edit)
           assert not edited["clients"][0]["needs_reload"]
           assert edited["clients"][0]["hostname"] == "dashboard-test"
@@ -94,5 +101,6 @@ jobs:
           added = apply(dict(action="add", serial=client["serial"], version=removed["version"],
                              profile="thermostat", fields=dict(hostname="dashboard-test", ip=client["ip"])))
           assert added["clients"][0]["serial"] == client["serial"]
+          assert added["clients"][0]["thermostat_revision"] == "missing"
           PY
           grep -q 'hostname: dashboard-test' "$config_dir/fleet.yaml"
