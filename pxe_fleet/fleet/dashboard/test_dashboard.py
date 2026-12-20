@@ -10,7 +10,9 @@ import unittest
 
 import yaml
 
+from ..config import client_spec, validate
 from ..progress import Controller
+from ..ram import state_reply
 from .__main__ import DashboardSocket, Handler, make_server
 from .config import Config, Conflict
 from .snapshot import Fleet, read_state
@@ -51,6 +53,61 @@ class DashboardTest(unittest.TestCase):
     def save(self, fields, action="edit", serial="1234abcd", profile="pi"):
         return self.fleet.snapshot(dict(version=self.version, action=action, serial=serial,
                                         profile=profile, fields=fields))
+
+    def test_ssh_inheritance_override_disable_and_restore(self):
+        public = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGM9EafSiWjW1PQNmRh7Bqp0dumISkOv+0fbOGNceyUi"
+        for original in (CONFIG, json.dumps(yaml.safe_load(CONFIG))):
+            self.path.write_text(original)
+            self.version = self.fleet.snapshot()["version"]
+            saved = self.fleet.snapshot(dict(action="ssh", version=self.version, ssh_authorized_keys=[public]))
+            self.assertEqual(saved["ssh_authorized_keys"], [public])
+            for override in ([public + " alternate"], [], None):
+                self.version = saved["version"]
+                saved = self.save({"ssh_authorized_keys": override})
+                self.assertEqual(saved["clients"][0]["ssh_authorized_keys"], override)
+                cfg = validate(yaml.safe_load(self.path.read_bytes()))
+                client = cfg["clients"][0]
+                self.assertEqual("ssh_authorized_keys" in client, override is not None)
+                self.assertEqual(client_spec(cfg, client)["ssh_authorized_keys"],
+                                 [public] if override is None else override)
+            self.version = saved["version"]
+            with self.assertRaises(ValueError):
+                self.save({"ssh_authorized_keys": ["ssh-ed25519 malformed"]})
+            self.assertEqual(self.fleet.snapshot()["version"], self.version)
+
+    def test_private_thermostat_seed_and_concurrent_replacement(self):
+        self.fleet.storage = self.state.parent
+        added = self.save({"ip": "192.0.2.22", "hostname": "valve"}, "add", "23456789", "thermostat")
+        self.assertEqual(added["clients"][1]["status"], "attention")
+        contents = ('device_id="valve"\nname="Valve"\ntimezone="UTC"\nserial_device="ttyACM0"\n'
+                    '[mqtt]\nhost="broker"\nusername="valve"\npassword="private-test-value"\n')
+        request = dict(action="thermostat", serial="23456789", version=added["version"],
+                       revision="missing", toml=contents)
+        for bad in (dict(serial="1234abcd"), dict(toml=contents + "["), dict(toml=contents + "#" * 4096),
+                    dict(toml=contents.replace('host="broker"', 'port=0'))):
+            with self.assertRaises(ValueError) as error:
+                self.fleet.snapshot({**request, **bad})
+            self.assertNotIn("private-test-value", str(error.exception))
+        saved = self.fleet.snapshot(request)
+        self.assertEqual(saved["version"], added["version"])
+        self.assertEqual(saved["clients"][1]["status"], "waiting")
+        self.assertNotIn("private-test-value", json.dumps(saved))
+        self.assertNotIn("private-test-value", self.path.read_text())
+        directory = self.state.parent / "private/23456789/pxe-mqtt-thermostat"
+        self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((directory / "config.toml").stat().st_mode & 0o777, 0o600)
+        app = yaml.safe_load(self.path.read_bytes())["clients"][1]["alpine"]["appdata"]
+        self.assertEqual(state_reply(directory, app)["seeds"]["config.toml"], contents)
+        with self.assertRaises(Conflict):
+            self.fleet.snapshot(request)
+        self.fleet.snapshot({**request, "revision": saved["clients"][1]["thermostat_revision"],
+                             "toml": contents.replace("broker", "new-broker")})
+        self.assertIn("new-broker", state_reply(directory, app)["seeds"]["config.toml"])
+        (directory / "config.toml").unlink()
+        (directory / "config.toml").symlink_to(self.path)
+        with self.assertRaises(ValueError):
+            self.fleet.snapshot(request)
+        self.assertEqual(self.fleet.snapshot()["version"], added["version"])
 
     def test_yaml_edit_preserves_unmanaged_settings_and_full_serial(self):
         registered = yaml.safe_load(CONFIG)["clients"][0]

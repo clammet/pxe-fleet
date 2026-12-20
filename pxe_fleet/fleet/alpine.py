@@ -9,7 +9,7 @@ import tarfile
 import tempfile
 
 from . import images
-from .build import chroot_mounts, put
+from .build import chroot_mounts, install_authorized_keys, put
 from .config import https
 from .util import capture, digest, run
 
@@ -91,8 +91,26 @@ def userspace(cache, packages):
         yield root, digest([archive.stem, installed])
 
 
+def configure_ssh(root, keys):
+    if not keys:
+        return
+    install_authorized_keys(root, keys)
+    # OpenRC generates a fresh host identity in the RAM overlay at boot.
+    put(root, "etc/ssh/sshd_config",
+        "HostKey /etc/ssh/ssh_host_ed25519_key\nAllowUsers root\n"
+        "PermitRootLogin prohibit-password\nAuthenticationMethods publickey\n"
+        "PasswordAuthentication no\nKbdInteractiveAuthentication no\nSubsystem sftp internal-sftp\n")
+    put(root, "etc/conf.d/sshd",
+        "key_types_to_generate=ed25519\nrc_before=fleet-alpine\n"
+        "start_post() { ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub; }\n")
+    link = root / "etc/runlevels/default/sshd"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to("../../init.d/sshd")
+
+
 def build_root(root, base, alpine_base, spec, generation, token, cache):
     run(["cp", "-a", "--reflink=auto", alpine_base, root])
+    configure_ssh(root, spec["ssh_authorized_keys"])
     account = spec["alpine"]["appdata"]
     if account:
         name = account["name"]

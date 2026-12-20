@@ -214,6 +214,7 @@ small {font-size:13px}
 }
 @media (max-width:640px) {
   .wrap {width:92%}
+  .heading {flex-wrap:wrap;gap:12px}
   .bar {height:auto;flex-wrap:wrap}
   .brand {height:60px;font-size:19px;gap:7px}
   .brand svg {width:30px}

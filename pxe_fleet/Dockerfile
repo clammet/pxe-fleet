@@ -12,7 +12,7 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 python3-yaml python3-ruamel.yaml ca-certificates curl dnsmasq-base nfs-kernel-server \
     rpcbind util-linux e2fsprogs dosfstools mtools rsync xz-utils kmod \
-    qemu-user-static binfmt-support tini squashfs-tools openssl \
+    qemu-user-static binfmt-support tini squashfs-tools openssl openssh-client tzdata \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /opt/pxe-fleet
 COPY fleet ./fleet

@@ -125,6 +125,7 @@ function updateStatus(c) {
 }
 
 function deployment(c) {
+  if (c.thermostat_revision === "missing") return "Missing config.toml";
   const job = c.build;
   if (c.needs_reload) return "Settings pending";
   if (job?.status === "blocked") return "Waiting for rollout";
@@ -190,9 +191,12 @@ async function sync(change) {
     if (!data.can_add && !data.config_errors?.length && data.controller_status !== "starting")
       notes.push("Read-only configuration. Mount the Fleet configuration directory writable to add or edit clients.");
     if (change) {
-      dialog.close();
+      const added = change.action === "add" && data.clients.find(c => c.serial === change.serial.toLowerCase().slice(-8));
+      if (added?.thermostat_revision === "missing" && data.can_add) thermostat(added);
+      else dialog.close();
       if (change.action === "add") clearFilters();
       if (change.action === "check") toast("OS check queued.");
+      else if (change.action === "thermostat") toast("config.toml saved for the next startup.");
       else toast(data.demo ? "Demo updated." : "Configuration saved.");
     }
     if (data.applying && !data.reload_error)
@@ -249,6 +253,7 @@ function render() {
   document.title = (activity ? "Activity" : "Clients") + " · PXE Fleet";
   $("#add").hidden = activity || data?.can_add === false;
   $("#add").disabled = !data;
+  $("#ssh").hidden = activity || !data?.can_add;
   if (!data) return;
   if (data.config_errors?.length) {
     $("#activity").hidden = true;
@@ -357,19 +362,26 @@ function show(title, content, actions = "") {
 dialog.onclick = e => {
   if (e.target === dialog) dialog.close();
 };
-dialog.onclose = () => selected = null;
+dialog.onclose = () => {
+  selected = null;
+  if ($("#toml")) $("#toml").value = "";
+};
 const cancel = '<button class="button" id="cancel">Cancel</button>';
 
 function details(serial) {
   const c = data.clients.find(item => item.serial === serial);
   if (!c) return dialog.close();
+  const keys = c.ssh_authorized_keys ?? data.ssh_authorized_keys;
   const facts = entries => `<dl>${entries.map(([key,value]) =>
     `<dt>${key}</dt><dd>${value || "—"}</dd>`).join("")}</dl>`;
   show("Client details", `<div class="profile">${identity(c)}${badge(c)}</div>
     <p>${escapeHTML(c.reason)}</p>
+    ${c.thermostat_revision && c.thermostat_revision !== "unavailable" && data.can_add ?
+      `<button class="button" id="thermostat">${c.thermostat_revision === "missing" ? "Add" : "Replace"} config.toml</button>` : ""}
     ${c.needs_reload ? "<p>The controller is still using an earlier configuration.</p>" : ""}
     ${facts([["Last seen", since(c.last_seen)], ["IP address", c.ip], ["Model", model(c)],
-             ["Boot image", imageLabel(c)], ["SD updates", c.sd_updates ? "Enabled" : "Disabled"]])}
+             ["Boot image", imageLabel(c)], ["SD updates", c.sd_updates ? "Enabled" : "Disabled"],
+             ["SSH configuration", keys.length ? `<code>ssh root@${c.ip}</code> · ${c.ssh_authorized_keys ? "Client keys" : "Fleet keys"}` : "Disabled"]])}
     ${jobDetails(c)}
     <h3>Rollout · ${escapeHTML(updateStatus(c))}</h3>
     ${c.pending_since ? `<p>Started ${since(c.pending_since)} · Health deadline ${scheduled(c.pending_since + data.timeout)}</p>` : ""}
@@ -385,6 +397,7 @@ function details(serial) {
     data.writable ? `<button class="link danger" id="remove">Remove client</button>
      <button id="edit" class="button primary">${icon("edit")}Edit client</button>` : "");
   selected = serial;
+  if ($("#thermostat")) $("#thermostat").onclick = () => thermostat(c);
   if (data.writable) {
     $("#edit").onclick = () => edit(c);
     $("#remove").onclick = () => remove(c);
@@ -404,6 +417,42 @@ function remove(c) {
   };
 }
 
+function thermostat(c) {
+  const version = data.version;
+  const revision = c.thermostat_revision;
+  show(`Thermostat · ${escapeHTML(c.hostname)}`, `
+    <form id="form" autocomplete="off">
+      <label class="full">config.toml<textarea id="toml" rows="13" required spellcheck="false"
+        autocapitalize="off" placeholder="Paste the complete thermostat configuration"></textarea></label>
+      <small class="full">${revision === "missing" ? "A client waiting for this file can retry immediately." :
+        "This replaces the saved file. A running thermostat reads it on the next boot."}
+        The file is private and cannot be read back here. Maximum 4 KiB.</small>
+    </form>`, cancel + '<button class="button primary" id="submit" form="form">Save config.toml</button>');
+  $("#form").onsubmit = event => {
+    event.preventDefault();
+    $("#submit").disabled = true;
+    sync({action:"thermostat", serial:c.serial, version, revision, toml:$("#toml").value});
+  };
+  $("#toml").focus();
+}
+
+const keyLines = field => field.value.split("\n").map(line => line.trim()).filter(Boolean);
+const keyField = keys => `<label class="full">SSH public keys<textarea name="ssh_keys" spellcheck="false"
+  rows="4" placeholder="One OpenSSH public key per line">${escapeHTML(keys?.join("\n"))}</textarea></label>`;
+$("#ssh").onclick = () => {
+  const version = data.version;
+  show("Fleet SSH keys", `<form id="form">
+    ${keyField(data.ssh_authorized_keys)}
+    <small class="full">These keys grant root access on clients that inherit Fleet keys.
+    Leave blank to disable inherited access. Changes can trigger a new OS rollout and reboot.</small>
+    </form>`, cancel + '<button class="button primary" id="submit" form="form">Save keys</button>');
+  $("#form").onsubmit = event => {
+    event.preventDefault();
+    $("#submit").disabled = true;
+    sync({action:"ssh", version, ssh_authorized_keys:keyLines($("#form").elements.ssh_keys)});
+  };
+};
+
 function edit(c) {
   const version = data.version;
   const field = (label, key, attrs = "") => `<label>${label}<input name="${key}" value="${escapeHTML(c?.[key])}" required ${attrs}></label>`;
@@ -420,9 +469,20 @@ function edit(c) {
     <label class="check"><input type="checkbox" name="sd_updates" ${c?.sd_updates === false ? "" : "checked"}>Automatic SD updates</label>
     ${field("RAM root size", "ram_root_size")}${field("RAM data size", "ram_data_size")}
     <label class="full">Boot options<textarea name="boot_options" rows="3" placeholder="One setting per line">${escapeHTML(c?.boot_options.join("\n"))}</textarea></label>
+    <label class="full">Root SSH access<select name="ssh_mode">
+      <option value="inherit">Inherit Fleet keys (${data.ssh_authorized_keys.length})</option>
+      <option value="override">Override with client keys</option>
+      <option value="disabled">Disabled</option></select></label>
+    ${keyField(c?.ssh_authorized_keys)}
     <small class="full" id="hint"></small>
     </form>`, cancel + `<button id="submit" class="button primary" form="form">${c ? "Save changes" : "Add client"}</button>`);
   const f = $("#form").elements;
+  f.ssh_mode.value = !c?.ssh_authorized_keys ? "inherit" : c.ssh_authorized_keys.length ? "override" : "disabled";
+  f.ssh_mode.onchange = () => {
+    f.ssh_keys.parentNode.hidden = f.ssh_mode.value !== "override";
+    f.ssh_keys.required = !f.ssh_keys.parentNode.hidden;
+  };
+  f.ssh_mode.onchange();
   function storage() {
     for (const key of ["ram_root_size", "ram_data_size"]) {
       f[key].disabled = f.os_storage.value !== "ram";
@@ -438,7 +498,7 @@ function edit(c) {
     f.ram_root_size.value = c?.ram_root_size || (alpine ? data.thermostat.ram_root_size : "50%");
     f.ram_data_size.value = c?.ram_data_size || (alpine ? data.thermostat.ram_data_size : "10%");
     if (!c) f.boot_options.value = alpine ? data.thermostat.boot_options.join("\n") : "";
-    $("#hint").textContent = (alpine && !c ? "Uses the thermostat release bundle. Provision the private config.toml separately. " : "")
+    $("#hint").textContent = (alpine && !c ? "After adding the client, provide its private config.toml. " : "")
       + (data.demo ? "Demo changes are temporary." : "Match the DHCP reservation. Fleet will apply changes and check for OS updates automatically.");
     storage();
   }
@@ -448,8 +508,13 @@ function edit(c) {
   $("#form").onsubmit = event => {
     event.preventDefault();
     const fields = {hostname: f.hostname.value.trim(), ip: f.ip.value.trim(), model: f.model.value,
+      ssh_authorized_keys: f.ssh_mode.value === "inherit" ? null : f.ssh_mode.value === "disabled" ? [] : keyLines(f.ssh_keys),
       os_storage: f.os_storage.value, sd_updates: f.sd_updates.checked,
       boot_options: f.boot_options.value.split("\n").map(s => s.trim()).filter(Boolean)};
+    if (f.ssh_mode.value === "override" && !fields.ssh_authorized_keys.length) {
+      f.ssh_keys.focus();
+      return;
+    }
     if (fields.os_storage === "ram") {
       fields.ram_root_size = f.ram_root_size.value.trim();
       fields.ram_data_size = f.ram_data_size.value.trim();

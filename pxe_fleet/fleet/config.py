@@ -138,6 +138,15 @@ def validate_addresses(cfg, clients, *, require_client):
         raise ConfigError(*issues)
 
 
+def ssh_keys(value):
+    result = []
+    for key in array(value, "ssh_authorized_keys"):
+        if not line(key, "SSH public key").strip() or "PRIVATE KEY" in key:
+            fail("Enter SSH public keys only, one per line.")
+        result.append(key)
+    return result
+
+
 def validate(raw, *, require_client=True):
     cfg = copy.deepcopy(raw)
     keys(cfg, "server_ip control_port ram_https_port os_check_hours app_update_minutes boot_timeout_seconds min_free_gib dns ssh_authorized_keys image image_armhf clients", "fleet")
@@ -155,7 +164,7 @@ def validate(raw, *, require_client=True):
             fail("At least one DNS server is required")
     elif cfg["server_ip"] is not None:
         cfg["dns"] = [cfg["server_ip"]]
-    cfg["ssh_authorized_keys"] = [line(v, "SSH public key") for v in array(cfg.get("ssh_authorized_keys", []), "ssh_authorized_keys")]
+    cfg["ssh_authorized_keys"] = ssh_keys(cfg.get("ssh_authorized_keys", []))
     for field in ("image", "image_armhf"):
         image = cfg.setdefault(field, {})
         keys(image, "url sha256", field)
@@ -165,7 +174,9 @@ def validate(raw, *, require_client=True):
             image["sha256"] = image["sha256"].lower()
     serials, ips, hosts = set(), set(), set()
     for c in clients:
-        keys(c, "serial ip hostname model boot_options sd_updates os_storage ram_root_size ram_data_size ram_container_size container_storage_gib apt containers alpine", "client")
+        keys(c, "serial ip hostname model boot_options sd_updates os_storage ram_root_size ram_data_size ram_container_size container_storage_gib apt containers alpine ssh_authorized_keys", "client")
+        if "ssh_authorized_keys" in c:
+            c["ssh_authorized_keys"] = ssh_keys(c["ssh_authorized_keys"])
         if c.setdefault("os_storage", "nfs") not in ("nfs", "ram"):
             fail("os_storage must be nfs or ram")
         root_default, data_default = ("256M", "8M") if "alpine" in c else ("50%", "10%")
@@ -286,6 +297,8 @@ def validate_alpine(client):
     for key in ("packages", "services"):
         for value in array(alpine.setdefault(key, []), "alpine." + key):
             string(value, r"[a-z0-9][a-z0-9+_.-]{0,79}", "alpine." + key)
+    if "sshd" in alpine["services"]:
+        fail("Configure Alpine SSH with ssh_authorized_keys instead of alpine.services.")
     bundle = alpine.setdefault("bundle", None)
     if bundle is not None:
         keys(bundle, "url sha256 release_url asset", "alpine.bundle")
@@ -318,4 +331,5 @@ def validate_alpine(client):
 
 
 def client_spec(cfg, client):
-    return {**client, **{k: cfg[k] for k in ("server_ip", "control_port", "app_update_minutes", "boot_timeout_seconds", "dns", "ssh_authorized_keys")}}
+    return {"ssh_authorized_keys": cfg["ssh_authorized_keys"], **client,
+            **{k: cfg[k] for k in ("server_ip", "control_port", "app_update_minutes", "boot_timeout_seconds", "dns")}}

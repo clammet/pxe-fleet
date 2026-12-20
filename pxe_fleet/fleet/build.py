@@ -188,6 +188,11 @@ def update_base(release, root, arch="arm64", refresh=True):
     return digest({"image_sha256": release["sha256"], "packages": sorted(versions.splitlines()), "builder": source_revision()})
 
 
+def install_authorized_keys(root, keys):
+    put(root, "root/.ssh/authorized_keys", "\n".join(keys) + "\n", 0o600)
+    (root / "root/.ssh").chmod(0o700)
+
+
 def prepare_client(root, spec, generation, token, data_export):
     from .client import render_quadlet
     config = {**spec, "generation": generation, "token": token}
@@ -224,8 +229,7 @@ def prepare_client(root, spec, generation, token, data_export):
     put(root, "etc/ssh/sshd_config.d/00-fleet.conf", "PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin prohibit-password\nHostKey /appdata/.fleet/ssh/ssh_host_ed25519_key\n")
     put(root, "etc/systemd/system/ssh.service.d/fleet.conf", "[Unit]\nRequires=fleet-prepare.service\nAfter=fleet-prepare.service\n")
     if spec["ssh_authorized_keys"]:
-        put(root, "root/.ssh/authorized_keys", "\n".join(spec["ssh_authorized_keys"]) + "\n", 0o600)
-        (root / "root/.ssh").chmod(0o700)
+        install_authorized_keys(root, spec["ssh_authorized_keys"])
         link = root / "etc/systemd/system/multi-user.target.wants/ssh.service"
         link.parent.mkdir(parents=True, exist_ok=True)
         link.unlink(missing_ok=True)

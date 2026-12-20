@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 
 import yaml
@@ -14,11 +15,11 @@ from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
-from ..config import parse_config, read_config, validate
+from ..config import parse_config, read_config, ssh_keys, validate
 
 TEMPLATE = Path(__file__).with_name("thermostat.yaml")
 FIELDS = {"hostname", "ip", "model", "sd_updates", "boot_options", "os_storage",
-          "ram_root_size", "ram_data_size"}
+          "ram_root_size", "ram_data_size", "ssh_authorized_keys"}
 
 
 class Conflict(ValueError):
@@ -42,6 +43,7 @@ def client_view(client):
         "os_storage": client.get("os_storage", "nfs"),
         "sd_updates": client.get("sd_updates", True),
         "boot_options": client.get("boot_options", []),
+        "ssh_authorized_keys": client.get("ssh_authorized_keys"),
         "ram_root_size": client.get("ram_root_size", "256M" if alpine else "50%"),
         "ram_data_size": client.get("ram_data_size", "8M" if alpine else "10%"),
     }
@@ -58,8 +60,22 @@ def yaml_hostname(hostname):
     return hostname
 
 
+def validate_public_keys(value):
+    for key in ssh_keys(value):
+        result = subprocess.run(["ssh-keygen", "-lf", "-"], input=(key + "\n").encode(),
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if result.returncode:
+            raise ValueError("Enter a valid OpenSSH public key on each line.")
+
+
 def change(config, request, registered):
     action = request["action"]
+    if action == "ssh":
+        keys = request["ssh_authorized_keys"]
+        validate_public_keys(keys)
+        config["ssh_authorized_keys"] = keys
+        validate(config, require_client=False)
+        return
     serial = suffix(request["serial"])
     clients = config.setdefault("clients", [])
     index = next((i for i, c in enumerate(clients) if suffix(c["serial"]) == serial), None)
@@ -92,6 +108,12 @@ def change(config, request, registered):
         if fields.get("os_storage", current["os_storage"]) != current["os_storage"]:
             raise ValueError("Storage is chosen when adding a client.")
         fields = {k: v for k, v in fields.items() if v != current[k] or type(v) is not type(current[k])}
+    if "ssh_authorized_keys" in fields:
+        if fields["ssh_authorized_keys"] is None:
+            client.pop("ssh_authorized_keys", None)
+            fields = {k: v for k, v in fields.items() if k != "ssh_authorized_keys"}
+        else:
+            validate_public_keys(fields["ssh_authorized_keys"])
     client.update(fields)
     validate(config)
 
@@ -111,16 +133,20 @@ def encode(original, before, after):
     editor.indent(mapping=2, sequence=4, offset=2)
     try:
         doc = editor.load(original)
-        clients = doc.setdefault("clients", [])
-        retained = {suffix(c["serial"]) for c in after["clients"]}
+        if before.get("ssh_authorized_keys") != after.get("ssh_authorized_keys"):
+            doc["ssh_authorized_keys"] = after["ssh_authorized_keys"]
+        clients = doc.setdefault("clients", []) if "clients" in after else []
+        retained = {suffix(c["serial"]) for c in after.get("clients", [])}
         for i, old in enumerate(before.get("clients", [])):
             if suffix(old["serial"]) not in retained:
                 del clients[i]
                 break
+            if "ssh_authorized_keys" not in after["clients"][i]:
+                clients[i].pop("ssh_authorized_keys", None)
             for key, value in after["clients"][i].items():
                 if old.get(key) != value:
                     clients[i][key] = yaml_hostname(value) if key == "hostname" else value
-        if len(after["clients"]) > len(clients):
+        if len(after.get("clients", [])) > len(clients):
             new = after["clients"][-1].copy()
             new["serial"] = DoubleQuotedScalarString(new["serial"])
             new["hostname"] = yaml_hostname(new["hostname"])

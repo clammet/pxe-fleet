@@ -1,6 +1,7 @@
 """Project the controller journal into a small, public client summary."""
 
 from collections import deque
+from contextlib import nullcontext
 import json
 import re
 import shutil
@@ -8,7 +9,8 @@ from threading import Lock
 import time
 
 from ..config import ConfigError, architecture
-from .config import FIELDS, client_view, suffix, thermostat_profile
+from .config import Conflict, FIELDS, client_view, suffix, thermostat_profile
+from .thermostat import revision, save_seed, seed_path
 
 STALE_SECONDS = 120
 
@@ -47,7 +49,18 @@ def describe(client, entry, now, monitoring, storage=None):
     sd = report.get("sd") or {}
     pending = entry.get("pending") or {}
     seen = entry.get("last_seen")
-    if not monitoring:
+    seed = None
+    try:
+        path = seed_path(storage, client)
+        if path:
+            seed = revision(path)
+    except (OSError, ValueError):
+        seed = "unavailable"
+    if seed == "missing":
+        status, reason = "attention", "Missing config.toml. Provide the private thermostat configuration to complete startup."
+    elif seed == "unavailable":
+        status, reason = "attention", "Cannot access config.toml. Check the private storage directory."
+    elif not monitoring:
         status, reason = "unknown", "No controller state file connected."
     elif seen is None:
         status, reason = "waiting", "Waiting for the first client report."
@@ -68,7 +81,7 @@ def describe(client, entry, now, monitoring, storage=None):
         return seen + sign * value if seen and type(value) is int and 0 <= value < 2**32 else None
 
     return {
-        **desired, "architecture": architecture(client["model"]),
+        **desired, "architecture": architecture(client["model"]), "thermostat_revision": seed,
         "locations": locations(storage, client, entry) if storage else None,
         "pending_since": pending.get("started"), "update_failed": bool(report.get("update_error")),
         "update_phase": update_phase if update_phase in ("packages", "services", "containers", "sync") else None,
@@ -140,7 +153,7 @@ class Fleet:
                 self.controller.check.set()
                 result["check_queued"] = True
             elif request is not None:
-                if status == "starting" or (status == "paused" and request["action"] != "add"):
+                if status == "starting" or (status == "paused" and request["action"] not in ("add", "ssh", "thermostat")):
                     raise ValueError("Fleet must be running before the dashboard can save client edits.")
                 try:
                     entries = self.reports(now) if self.reports else {}
@@ -148,11 +161,16 @@ class Fleet:
                     if status != "paused":
                         raise
                     entries = {}
-                if self.controller:
-                    with self.controller.publication:
+                with self.controller.publication if self.controller else nullcontext():
+                    if request["action"] == "thermostat":
+                        _, config, version = self.config.read()
+                        if not self.config.writable():
+                            raise ValueError("The Fleet configuration is mounted read-only.")
+                        if request["version"] != version:
+                            raise Conflict("Fleet configuration changed. Reopen the form.")
+                        save_seed(self.storage, config, request)
+                    else:
                         self.config.save(request, entries)
-                else:
-                    self.config.save(request, entries)
             try:
                 _, config, version = self.config.read()
             except ConfigError as error:
@@ -175,6 +193,7 @@ class Fleet:
             events = result.pop("events", []) + list(self.events)
             can_add = status != "starting" and self.config.writable()
             return dict(result, clients=clients, version=version, server=result["server"] or config.get("server_ip"),
+                        ssh_authorized_keys=config.get("ssh_authorized_keys", []),
                         applying=status == "running" and not result["demo"] and version != result["applied_version"],
                         timeout=config.get("boot_timeout_seconds", 900),
                         writable=can_add and status != "paused", can_add=can_add,

@@ -64,6 +64,25 @@ not a secure-boot system. Root exports are restricted to each reserved address.
 | `image` | `{}` | Optional fixed ARM64 HTTPS image URL and SHA256 |
 | `image_armhf` | `{}` | Optional fixed 32-bit Raspberry Pi OS image URL and SHA256 for Pi 1/2 |
 
+## SSH access
+
+Use **SSH keys** on the dashboard to set the fleet-wide `ssh_authorized_keys`
+list. Paste one OpenSSH public key per line. The standalone dashboard uses
+`ssh-keygen` to check submitted keys. Anyone who can change these settings can
+grant root access to clients. Keep the dashboard behind authenticated HTTPS or
+use it locally.
+
+In **Edit client**, choose **Root SSH access**. Inherit omits the client
+setting, Override replaces the fleet list with the client's keys, and Disabled
+sets `ssh_authorized_keys: []` on the client. SSH is off with no effective keys.
+Key changes take effect when the client boots the replacement generation.
+Older generations retain their original keys, including after rollback.
+
+Connect with `ssh root@<client-ip>`. On Alpine, OpenRC starts SSH independently
+of application provisioning. It generates an Ed25519 host key in RAM and prints
+the fingerprint on the console at every boot. Verify the new fingerprint before
+accepting a changed host key. The in-memory Fleet log is at `/run/fleet.log`.
+
 ## Client storage mode
 
 Set `os_storage` under each client **before the controller first registers it**.
@@ -441,10 +460,17 @@ PYTHONPATH=pxe_fleet python3 -m fleet.dashboard --config ./fleet.yaml --state ./
   Live build stages and manual checks require the integrated dashboard.
   Omit `--state` to use the editor without monitoring.
 - Add Raspberry Pi OS clients or choose the included Alpine MQTT thermostat
-  profile. Match the IP address to the client's DHCP reservation. Configure the
-  thermostat's private appdata separately. The editor preserves advanced settings,
-  and keeps existing serial and storage values fixed. Removal has the same effect
+  profile. Match the IP address to the client's DHCP reservation. The editor preserves
+  advanced settings and keeps existing serial and storage values fixed. Removal has the same effect
   as deleting a client in the configuration file.
+- For a thermostat, paste a complete **config.toml** after adding the client or
+  open client details to add or replace it. This requires controller storage
+  (use `--state` for the standalone dashboard). The dashboard checks TOML syntax,
+  required fields and the 4 KiB limit. It saves a private file under
+  `private/<serial>/pxe-mqtt-thermostat/` and never returns the contents.
+  Provision the MQTT account on the broker separately. A client waiting for
+  the missing file can retry without a rebuild. A running thermostat picks up
+  a replacement at its next boot. Keep a private copy for later edits.
 - Saving requires write access to the configuration directory for atomic replacement
   and permission to preserve the file's owner and group. If Home Stack generates the file,
   carry the changes back to its source configuration before reprovisioning.

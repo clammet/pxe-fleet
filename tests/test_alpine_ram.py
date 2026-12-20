@@ -1,3 +1,4 @@
+from contextlib import ExitStack, nullcontext
 import http.client
 import io
 import json
@@ -8,9 +9,10 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from fleet import ram
+from fleet import alpine, ram
 from fleet.alpine_client import AppData
 from fleet.config import ConfigError, client_spec, validate
+from fleet.server import stage_client
 from fleet.state import Store
 from fleet.util import digest, write_json
 
@@ -25,6 +27,34 @@ def config():
 
 
 class AlpineTests(unittest.TestCase):
+    def test_alpine_ssh_isolated_by_effective_keys(self):
+        cfg = config()
+        cfg["ssh_authorized_keys"] = ["fleet-key"]
+        client = cfg["clients"][0]
+        userspaces = {}
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as builds:
+            store = Store(directory)
+            builds.enter_context(patch("fleet.server.check_space"))
+            builds.enter_context(patch.object(store, "stage"))
+            packages = builds.enter_context(patch.object(alpine, "userspace",
+                                            side_effect=lambda cache, names: nullcontext((cache, "revision"))))
+            for i, override in enumerate((None, [], ["client-key"])):
+                if override is not None:
+                    client["ssh_authorized_keys"] = override
+                stage_client(store, cfg, client, None, "base", builds, userspaces)
+                root = store.path / str(i)
+                alpine.configure_ssh(root, client_spec(cfg, client)["ssh_authorized_keys"])
+                auth = root / "root/.ssh/authorized_keys"
+                self.assertEqual((root / "etc/runlevels/default/sshd").is_symlink(), override != [])
+                if override == []:
+                    self.assertFalse(auth.exists())
+                else:
+                    self.assertEqual(auth.read_text().splitlines(), override or ["fleet-key"])
+                    self.assertEqual(auth.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(packages.call_count, 2)
+            self.assertIn("openssh-server", packages.call_args_list[0].args[1])
+            self.assertNotIn("openssh-server", packages.call_args_list[1].args[1])
+
     def test_explicit_alpine_preserves_nfs_for_rollback_but_does_not_export_its_root(self):
         with tempfile.TemporaryDirectory() as directory:
             store = Store(directory)

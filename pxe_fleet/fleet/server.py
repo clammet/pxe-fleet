@@ -20,7 +20,7 @@ import time
 
 from . import alpine, ram
 from .build import Builder
-from .config import ConfigError, architecture, parse_config, read_config, validate
+from .config import ConfigError, architecture, client_spec, parse_config, read_config, validate
 from .images import discover
 from .progress import Controller, Superseded, phase
 from .state import Store
@@ -341,7 +341,10 @@ def stage_client(store, cfg, client, base, fingerprint, builds, userspaces):
     if "alpine" not in client:
         return store.stage(cfg, client, base, fingerprint)
     phase("Preparing Alpine packages")
-    packages = tuple(sorted(set(client["alpine"]["packages"])))
+    requested = set(client["alpine"]["packages"])
+    if client_spec(cfg, client)["ssh_authorized_keys"]:
+        requested.update(("openssh-server", "openssh-keygen", "openssh-server-common-openrc"))
+    packages = tuple(sorted(requested))
     if packages not in userspaces:
         userspaces[packages] = builds.enter_context(alpine.userspace(store.path / "cache", packages))
     tree, revision = userspaces[packages]
