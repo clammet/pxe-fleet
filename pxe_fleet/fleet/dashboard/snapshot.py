@@ -2,10 +2,12 @@
 
 from collections import deque
 import json
+import re
+import shutil
 from threading import Lock
 import time
 
-from ..config import ConfigError
+from ..config import ConfigError, architecture
 from .config import FIELDS, client_view, suffix, thermostat_profile
 
 STALE_SECONDS = 120
@@ -18,7 +20,27 @@ def read_state(path):
     return state
 
 
-def describe(client, entry, now, monitoring):
+def locations(storage, client, entry):
+    serial = suffix(client["serial"])
+    roots = []
+    roles = {"Active": entry.get("active"), "Pending": (entry.get("pending") or {}).get("generation"),
+             "Reported": (entry.get("reported") or {}).get("generation"), "Previous": entry.get("previous")}
+    for generation in dict.fromkeys(roles.values()):
+        if not generation or not re.fullmatch("[a-f0-9]{24}", generation):
+            continue
+        directory = storage / "generations" / serial / generation
+        image = directory / "root.squashfs"
+        alpine = image.is_file()
+        root = image if alpine else directory / "root"
+        roots.append(dict(generation=generation, roles=[key for key, value in roles.items() if value == generation],
+                          path=str(root), available=root.exists(), export=None if alpine else f"/{serial}/roots/{generation}"))
+    app = client.get("alpine", {}).get("appdata")
+    data = storage / "private" / serial / app["name"] if app else storage / "appdata" / serial
+    return dict(roots=roots, boot=str(storage / "tftp" / serial),
+                appdata=None if client.get("os_storage") == "ram" and not app else str(data))
+
+
+def describe(client, entry, now, monitoring, storage=None):
     desired = client_view(client)
     registered = entry.get("client")
     report = entry.get("reported") or {}
@@ -39,8 +61,20 @@ def describe(client, entry, now, monitoring):
         status, reason = "attention", "Health checks have not passed. The client may still be starting."
     else:
         status, reason = "online", "The last report passed health checks."
+    update_phase = report.get("update_phase")
+
+    def report_time(field, sign):
+        value = report.get(field)
+        return seen + sign * value if seen and type(value) is int and 0 <= value < 2**32 else None
+
     return {
-        **desired, "status": status, "reason": reason, "last_seen": seen,
+        **desired, "architecture": architecture(client["model"]),
+        "locations": locations(storage, client, entry) if storage else None,
+        "pending_since": pending.get("started"), "update_failed": bool(report.get("update_error")),
+        "update_phase": update_phase if update_phase in ("packages", "services", "containers", "sync") else None,
+        "last_update": report_time("update_age", -1), "next_update": report_time("next_update", 1),
+        "sd_failed": bool(sd.get("error") or sd.get("failed_generation")),
+        "status": status, "reason": reason, "last_seen": seen,
         "needs_reload": bool(registered and "serial" in registered and client_view(registered) != desired),
         "reported": report.get("generation"), "active": entry.get("active"),
         "pending": pending.get("generation"), "previous": entry.get("previous"),
@@ -50,7 +84,8 @@ def describe(client, entry, now, monitoring):
 
 
 class Fleet:
-    def __init__(self, config, reports=None, controller=None):
+    def __init__(self, config, reports=None, controller=None, storage=None):
+        self.storage = storage
         self.config = config
         self.reports = reports
         self.controller = controller
@@ -82,6 +117,12 @@ class Fleet:
                     self.record(now, client, "Reported generation " + client["reported"][:8])
                 if client["pending"] and client["pending"] != old["pending"]:
                     self.record(now, client, "Rollout pending for " + client["pending"][:8])
+                if client["active"] and client["active"] != old["active"]:
+                    self.record(now, client, "Confirmed generation " + client["active"][:8])
+                if client["failed"] > old["failed"]:
+                    self.record(now, client, "Generation quarantined")
+                if client["updating"] != old["updating"]:
+                    self.record(now, client, "Update started" if client["updating"] else "Update ended")
                 if old["boot_id"] and client["boot_id"] and old["boot_id"] != client["boot_id"]:
                     self.record(now, client, "New boot detected")
         self.previous = current
@@ -89,33 +130,52 @@ class Fleet:
     def snapshot(self, request=None):
         with self.lock:
             now = time.time()
-            status, server, startup_error = self.controller() if self.controller else (None, None, None)
+            result = self.controller.snapshot() if self.controller else dict(controller_status=None, server=None)
+            status = result["controller_status"]
             monitoring = self.reports is not None and status in (None, "running")
-            result = dict(now=now, demo=self.config.path is None, monitoring=monitoring,
-                          controller_status=status, startup_error=startup_error, thermostat=self.thermostat)
-            if request is not None:
+            result.update(now=now, demo=self.config.path is None, monitoring=monitoring, thermostat=self.thermostat)
+            if request is not None and request["action"] == "check":
+                if status != "running" or result["demo"]:
+                    raise ValueError("Update checks require the running controller.")
+                self.controller.check.set()
+                result["check_queued"] = True
+            elif request is not None:
                 if status == "starting" or (status == "paused" and request["action"] != "add"):
                     raise ValueError("Fleet must be running before the dashboard can save client edits.")
-                entries = self.reports(now) if monitoring else {}
-                if status == "paused" and self.reports is not None:
-                    try:
-                        entries = self.reports(now)
-                    except FileNotFoundError:
-                        # A new controller may not have created a journal yet.
-                        pass
-                self.config.save(request, entries)
+                try:
+                    entries = self.reports(now) if self.reports else {}
+                except FileNotFoundError:
+                    if status != "paused":
+                        raise
+                    entries = {}
+                if self.controller:
+                    with self.controller.publication:
+                        self.config.save(request, entries)
+                else:
+                    self.config.save(request, entries)
             try:
                 _, config, version = self.config.read()
             except ConfigError as error:
                 return dict(result, clients=[], activity=list(self.events), version=None,
-                            server=server, writable=False, can_add=False, config_errors=error.issues)
-            if request is None:
-                entries = self.reports(now) if monitoring else {}
-            clients = [describe(c, entries.get(suffix(c["serial"]), {}), now, monitoring)
-                       for c in config.get("clients", [])]
+                            writable=False, can_add=False, config_errors=error.issues)
+            entries = self.reports(now) if monitoring else {}
+            jobs = result.pop("jobs", {})
+            clients = []
+            for client in config.get("clients", []):
+                serial = suffix(client["serial"])
+                item = describe(client, entries.get(serial, {}), now, monitoring, self.storage)
+                item["build"] = jobs.get(serial)
+                clients.append(item)
             if status in (None, "running"):
                 self.observe(clients, now)
+            if self.storage and self.storage.exists():
+                disk = shutil.disk_usage(self.storage)
+                result["storage"] = dict(path=str(self.storage), free=disk.free, total=disk.total,
+                                         reserve=config.get("min_free_gib", 8))
+            events = result.pop("events", []) + list(self.events)
             can_add = status != "starting" and self.config.writable()
-            return dict(result, clients=clients, version=version, server=server or config.get("server_ip"),
+            return dict(result, clients=clients, version=version, server=result["server"] or config.get("server_ip"),
+                        applying=status == "running" and not result["demo"] and version != result["applied_version"],
+                        timeout=config.get("boot_timeout_seconds", 900),
                         writable=can_add and status != "paused", can_add=can_add,
-                        activity=list(self.events), config_errors=[])
+                        activity=sorted(events, key=lambda e: e["time"], reverse=True)[:200], config_errors=[])

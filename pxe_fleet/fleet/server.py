@@ -22,6 +22,7 @@ from . import alpine, ram
 from .build import Builder
 from .config import ConfigError, architecture, parse_config, read_config, validate
 from .images import discover
+from .progress import Controller, Superseded, phase
 from .state import Store
 from .util import atomic_write, canonical, digest, run, write_json
 
@@ -32,11 +33,11 @@ def handler(store, cfg):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             match = re.fullmatch(r"/v1/clients/([a-f0-9]{8})/sd/([a-f0-9]{24})/(pi1|pi2|pi3|pi3plus|pi4)", self.path)
-            if not match or match[1] not in store.state["clients"]:
+            entry = store.state["clients"].get(match[1]) if match else None
+            if entry is None:
                 self.send_error(404)
                 return
             serial, generation, model = match.groups()
-            entry = store.state["clients"][serial]
             signature = hmac.new(entry["token"].encode(), ("GET " + self.path).encode(), hashlib.sha256).hexdigest()
             if self.client_address[0] != entry["client"]["ip"] or not hmac.compare_digest(signature, self.headers.get("X-Fleet-Signature", "")):
                 self.send_error(403)
@@ -59,11 +60,11 @@ def handler(store, cfg):
                 self.sd_state()
                 return
             match = re.fullmatch(r"/v1/clients/([a-f0-9]{8})", self.path)
-            if not match or match[1] not in store.state["clients"]:
+            entry = store.state["clients"].get(match[1]) if match else None
+            if entry is None:
                 self.send_error(404)
                 return
             serial = match[1]
-            entry = store.state["clients"][serial]
             if self.client_address[0] != entry["client"]["ip"]:
                 self.send_error(403)
                 return
@@ -100,13 +101,15 @@ def handler(store, cfg):
                 # Ignore replayed reports. Nonces are not persisted because they
                 # cannot authorize an arbitrary boot target, only report health.
                 with store.lock:
+                    if store.state["clients"].get(serial) is not entry:
+                        raise ValueError("Registration changed")
                     seen = getattr(self.server, "seen", {})
                     key = (serial, status["nonce"])
                     if key in seen:
                         raise ValueError("Replayed report")
                     seen[key] = time.monotonic()
                     self.server.seen = {k: v for k, v in seen.items() if time.monotonic() - v < 3600}
-                reply = canonical(store.report(serial, status, cfg["boot_timeout_seconds"]))
+                    reply = canonical(store.report(serial, status, cfg["boot_timeout_seconds"]))
             except (ValueError, KeyError, TypeError):
                 self.send_error(400)
                 return
@@ -121,12 +124,15 @@ def handler(store, cfg):
             # RAM clients have no persistent client filesystem. Keep only their
             # tiny SD transaction journal on the controller, accessed via HTTP.
             match = re.fullmatch(r"/v1/clients/([a-f0-9]{8})/sd-state/([a-f0-9]{32})", self.path)
-            if not match or match[1] not in store.state["clients"]:
+            entry = store.state["clients"].get(match[1]) if match else None
+            if entry is None:
                 self.send_error(404)
                 return
             serial, card_id = match.groups()
-            entry = store.state["clients"][serial]
-            if self.client_address[0] != entry["client"]["ip"] or not store.has_ram_client(serial):
+            with store.lock:
+                allowed = (store.state["clients"].get(serial) is entry and
+                           self.client_address[0] == entry["client"]["ip"] and store.has_ram_client(serial))
+            if not allowed:
                 self.send_error(403)
                 return
             try:
@@ -144,6 +150,8 @@ def handler(store, cfg):
                 if not isinstance(request, dict) or not re.fullmatch(r"[a-f0-9]{48}", str(request.get("nonce", ""))):
                     raise ValueError("Invalid SD journal request")
                 with store.lock:
+                    if store.state["clients"].get(serial) is not entry:
+                        raise ValueError("Registration changed")
                     journal = entry.get("sd_journal", {"version": 0, "card_id": None, "state": None})
                     if "state" in request:
                         if not isinstance(request["state"], dict) or type(request.get("version")) is not int:
@@ -189,7 +197,7 @@ class Services:
 
     def exports(self, excluded=()):
         clients = list(self.store.nfs_clients(excluded))
-        if not clients and not self.nfs_started:
+        if not clients and not self.nfs_started and not (self.store.path / "nfs-owner.json").exists():
             return
         starting = self.open_nfs() if not self.nfs_started else None
         pseudo = self.store.path / "nfs"
@@ -216,6 +224,22 @@ class Services:
             run(["umount", target])
         if target.exists():
             target.rmdir()
+
+    def unmount_client(self, serial):
+        path = self.store.path / "nfs" / serial
+        if not path.exists():
+            return
+        roots = path / "roots"
+        for target in roots.glob("*"):
+            self.unmount_generation(serial, target.name)
+        if roots.exists():
+            roots.rmdir()
+        data = path / "appdata"
+        if data.exists():
+            if subprocess.run(["mountpoint", "-q", str(data)]).returncode == 0:
+                run(["umount", data])
+            data.rmdir()
+        path.rmdir()
 
     def spawn(self, args):
         self.processes.append(subprocess.Popen([str(a) for a in args]))
@@ -262,7 +286,75 @@ class Services:
                 process.kill()
 
 
-def reconcile(store, cfg, services, builder):
+def reconcile(store, cfg, services, builder, controller, current):
+    progress = controller.progress
+    token = progress.begin(cfg["clients"], current)
+    interrupted = True
+    try:
+        prune(store, services)
+        for arch in sorted({architecture(c["model"]) for c in cfg["clients"]}):
+            if not current():
+                raise Superseded
+            clients = [c for c in cfg["clients"] if architecture(c["model"]) == arch]
+            progress.base(arch)
+            try:
+                release = discover(cfg["image" if arch == "arm64" else "image_armhf"], arch)
+                check_space(store, cfg)
+                with builder.base(release, arch) as (base, fingerprint), ExitStack() as builds:
+                    phase("Base ready", base=str(base))
+                    userspaces = {}
+                    for client in clients:
+                        try:
+                            progress.start(client)
+                            generation = stage_client(store, cfg, client, base, fingerprint, builds, userspaces)
+                            serial = client["serial"]
+                            if not generation:
+                                job = progress.jobs[serial]
+                                progress.result(client, job["outcome"], job["phase"])
+                                continue
+                            phase("Exporting roots")
+                            services.exports()
+                            with controller.publication:
+                                phase("Publishing boot target")
+                                store.activate(serial, generation)
+                            progress.result(client, "published", "Boot target published")
+                        except Superseded:
+                            raise
+                        except Exception:
+                            progress.result(client, "failed", "Failed · " + progress.build["phase"])
+                            LOG.exception("Failed to stage client %s", client["serial"])
+            except Superseded:
+                raise
+            except Exception:
+                for client in clients:
+                    progress.result(client, "failed", "Failed · " + progress.build["phase"])
+                LOG.exception("Failed to build %s OS; existing generations retained", arch)
+        interrupted = False
+    except Superseded:
+        LOG.info("Build superseded before publication")
+    finally:
+        progress.finish(token, interrupted)
+
+
+def stage_client(store, cfg, client, base, fingerprint, builds, userspaces):
+    check_space(store, cfg)
+    if "alpine" not in client:
+        return store.stage(cfg, client, base, fingerprint)
+    phase("Preparing Alpine packages")
+    packages = tuple(sorted(set(client["alpine"]["packages"])))
+    if packages not in userspaces:
+        userspaces[packages] = builds.enter_context(alpine.userspace(store.path / "cache", packages))
+    tree, revision = userspaces[packages]
+    return store.stage(cfg, client, base, digest([fingerprint, revision]), alpine_base=tree)
+
+
+def check_space(store, cfg):
+    if shutil.disk_usage(store.path).free < cfg["min_free_gib"] * 1024 ** 3:
+        phase("Insufficient free space")
+        raise RuntimeError("Insufficient free space to stage an OS")
+
+
+def prune(store, services):
     # A stale/offline client's last reported root stays protected. Only roots
     # unreferenced for a full week can be unexported and removed.
     with store.lock:
@@ -275,35 +367,6 @@ def reconcile(store, cfg, services, builder):
                 shutil.rmtree(store.path / "tftp" / serial / "payloads" / generation, ignore_errors=True)
                 store.state["clients"][serial]["retired"].pop(generation, None)
             store.save()
-    for arch in sorted({architecture(c["model"]) for c in cfg["clients"]}):
-        try:
-            release = discover(cfg["image" if arch == "arm64" else "image_armhf"], arch)
-            if shutil.disk_usage(store.path).free < cfg["min_free_gib"] * 1024 ** 3:
-                raise RuntimeError("Insufficient free space to stage an OS; current generations retained")
-            with builder.base(release, arch) as (base, fingerprint), ExitStack() as builds:
-                userspaces = {}
-                for client in cfg["clients"]:
-                    if architecture(client["model"]) != arch:
-                        continue
-                    try:
-                        if shutil.disk_usage(store.path).free < cfg["min_free_gib"] * 1024 ** 3:
-                            raise RuntimeError("Insufficient free space for another client generation")
-                        if "alpine" in client:
-                            packages = tuple(sorted(set(client["alpine"]["packages"])))
-                            if packages not in userspaces:
-                                userspaces[packages] = builds.enter_context(alpine.userspace(store.path / "cache", packages))
-                            tree, revision = userspaces[packages]
-                            generation = store.stage(cfg, client, base, digest([fingerprint, revision]), alpine_base=tree)
-                        else:
-                            generation = store.stage(cfg, client, base, fingerprint)
-                        if generation:
-                            # Export before publishing a boot target or requesting reboot.
-                            services.exports()
-                            store.activate(client["serial"], generation)
-                    except Exception:
-                        LOG.exception("Failed to stage client %s; existing generation retained", client["serial"])
-        except Exception:
-            LOG.exception("Failed to build %s OS; existing generations retained", arch)
 
 
 def requests(store):
@@ -374,7 +437,22 @@ def serve(listener, stack):
     stack.callback(listener.shutdown)
 
 
-def run_controller(cfg, storage, stop, ready):
+def load_settings(data, running=None):
+    cfg = validate(parse_config(data), require_client=False)
+    if running and running["clients"] and "clients" not in cfg:
+        raise ConfigError("Set clients to an explicit empty list to remove all clients.")
+    if not cfg.setdefault("clients", []) and running is None:
+        return cfg
+    if not cfg["clients"] and cfg["server_ip"] is None:
+        cfg["server_ip"] = running["server_ip"]
+    cfg["server_ip"] = resolve_server_ip(cfg)
+    cfg.setdefault("dns", [cfg["server_ip"]])
+    if running and any(cfg[k] != running[k] for k in ("server_ip", "control_port", "ram_https_port")):
+        raise ConfigError("Changing the controller address or listening ports requires a controller restart.")
+    return cfg
+
+
+def run_controller(cfg, storage, stop, controller, path, data):
     with ExitStack() as listeners:
         store = Store(storage)
         lock = listeners.enter_context((store.path / "controller.lock").open("a"))
@@ -382,36 +460,84 @@ def run_controller(cfg, storage, stop, ready):
         services = Services(store, cfg)
         listeners.callback(services.close)
         control = listeners.enter_context(listen(ThreadingHTTPServer, cfg, "control_port", handler(store, cfg)))
-        clients = {serial: entry.get("client", {}) for serial, entry in store.state["clients"].items()}
-        clients.update((client["serial"], client) for client in cfg["clients"])
-        https_server = None
-        if any("alpine" in client for client in clients.values()) or (store.path / "ram-https.pem").exists():
-            context, cfg["ram_tls"] = ram.identity(store.path)
-            https_server = listeners.enter_context(listen(ram.Server, cfg, "ram_https_port", store, context))
+
+        def apply(settings):
+            clients = settings["clients"]
+            if "ram_tls" in cfg:
+                settings["ram_tls"] = cfg["ram_tls"]
+            elif any("alpine" in c for c in clients) or (store.path / "ram-https.pem").exists():
+                context, identity = ram.identity(store.path)
+                https = listeners.enter_context(listen(ram.Server, settings, "ram_https_port", store, context))
+                serve(https, listeners)
+                cfg["ram_tls"] = settings["ram_tls"] = identity
+            store.state["server_ip"] = settings["server_ip"]
+            archives = store.unregister(settings, services)
+            store.register(settings)
+            if settings is not cfg:
+                services.exports()
+                # The HTTP handler and services retain the original mapping.
+                cfg.update(settings)
+            controller.progress.applied(clients, archives)
+
         Builder(store.path).clean_stale()
-        store.register(cfg)
+        apply(cfg)
         store.recover()
-        for listener in (control, https_server):
-            if listener is not None:
-                serve(listener, listeners)
-        build_thread = None
+        serve(control, listeners)
         services.start()
-        ready()
+        controller.status = ("running", cfg["server_ip"], None)
+        controller.version = hashlib.sha256(data).hexdigest()
+        build_thread = None
         next_check = 0
+        controller.next_check = time.time()
+
+        def current():
+            return not stop.is_set() and read_config(path) == data
+
+        def build():
+            try:
+                reconcile(store, cfg, services, Builder(store.path), controller, current)
+            except Exception:
+                LOG.exception("OS update failed; existing roots remain available")
+
         while not stop.wait(2):
             services.check()
             store.expire(cfg["boot_timeout_seconds"])
             if requests(store):
-                next_check = 0
-            if time.monotonic() >= next_check and (build_thread is None or not build_thread.is_alive()):
-                def build():
-                    try:
-                        reconcile(store, cfg, services, Builder(store.path))
-                    except Exception:
-                        LOG.exception("OS update failed; existing roots remain available")
+                controller.check.set()
+            if build_thread and build_thread.is_alive():
+                continue
+            # Never mutate registrations or reconfigure exports underneath a build.
+            try:
+                updated = read_config(path)
+                if updated != data or controller.reload_error:
+                    settings = load_settings(updated, cfg)
+                    apply(settings)
+                    data = updated
+                    controller.version = hashlib.sha256(data).hexdigest()
+                    controller.check.set()
+                    LOG.info("Applied configuration for %d clients", len(cfg["clients"]))
+                controller.reload_error = None
+            except Exception as error:
+                message = str(error) if isinstance(error, ConfigError) else "Could not apply client settings. Check the controller log."
+                if controller.reload_error != message:
+                    LOG.exception("Configuration reload failed")
+                controller.reload_error = message
+                continue
+            if not cfg["clients"]:
+                controller.next_check = None
+                controller.check.clear()
+                continue
+            # If an edit arrived during a rollout, retry it as soon as that
+            # rollout settles, without repeatedly rebuilding for an offline Pi.
+            unblocked = any(job["status"] == "blocked" and not store.state["clients"][serial]["pending"]
+                            for serial, job in controller.progress.jobs.items())
+            if controller.check.is_set() or unblocked or time.monotonic() >= next_check:
+                controller.check.clear()
                 build_thread = threading.Thread(target=build, daemon=True)
                 build_thread.start()
-                next_check = time.monotonic() + cfg["os_check_hours"] * 3600
+                interval = cfg["os_check_hours"] * 3600
+                next_check = time.monotonic() + interval
+                controller.next_check = time.time() + interval
 
 
 def main():
@@ -426,7 +552,7 @@ def main():
     args = parser.parse_args()
 
     def load_config():
-        return validate(parse_config(read_config(args.config)))
+        return validate(parse_config(read_config(args.config)), require_client=args.resolve_server_ip)
 
     if args.validate or args.resolve_server_ip:
         try:
@@ -441,34 +567,43 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
 
-    status = ("starting", None, None)
-
-    def ready():
-        nonlocal status
-        status = ("running", cfg["server_ip"], None)
-
+    controller = Controller()
     with ExitStack() as listeners:
         dashboard = None
         if args.dashboard:
             from .dashboard.__main__ import container_server
             try:
-                dashboard = container_server(args.config, args.storage, lambda: status)
+                dashboard = container_server(args.config, args.storage, controller)
             except (ValueError, OSError) as error:
                 parser.error(f"Cannot start dashboard: {error}")
             if dashboard is not None:
                 serve(listeners.enter_context(dashboard), listeners)
-        cfg = None
-        try:
-            cfg = load_config()
-            cfg["server_ip"] = resolve_server_ip(cfg)
-            cfg.setdefault("dns", [cfg["server_ip"]])
-            run_controller(cfg, args.storage, stop, ready)
-        except ConfigError as error:
-            if dashboard is None:
-                parser.exit(os.EX_CONFIG, f"{args.config}: {error}\n")
-            status = ("paused", cfg["server_ip"] if cfg else None, str(error) if cfg else None)
-            LOG.error("Fleet paused: %s", error)
-            stop.wait()
+        while not stop.is_set():
+            cfg = None
+            try:
+                data = read_config(args.config)
+                cfg = load_settings(data)
+                if not cfg["clients"] and (args.storage / "state.json").is_file():
+                    # An offline config edit may have removed the final registration.
+                    state = json.loads((args.storage / "state.json").read_bytes())
+                    if state["clients"] and "clients" not in parse_config(data):
+                        raise ConfigError("Set clients to an explicit empty list to remove all clients.")
+                    if state["clients"] or state.get("removals"):
+                        cfg["server_ip"] = cfg["server_ip"] or state["server_ip"]
+                        cfg.setdefault("dns", [cfg["server_ip"]])
+                if cfg["server_ip"] is not None:
+                    controller.status = ("starting", cfg["server_ip"], None)
+                    run_controller(cfg, args.storage, stop, controller, args.config, data)
+                    return
+                controller.status = ("paused", cfg["server_ip"], None)
+            except ConfigError as error:
+                if dashboard is None:
+                    parser.exit(os.EX_CONFIG, f"{args.config}: {error}\n")
+                paused = ("paused", cfg["server_ip"] if cfg else None, str(error))
+                if controller.status != paused:
+                    LOG.error("Fleet paused: %s", error)
+                controller.status = paused
+            stop.wait(2)
 
 
 if __name__ == "__main__":

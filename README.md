@@ -58,8 +58,8 @@ tags update hourly on clients, using their selected storage mode.
 
 ## Client dashboard
 
-Use the optional dashboard to monitor client health and boot generations, and to
-edit Fleet client configuration. See the [dashboard setup](pxe_fleet/DOCS.md#client-dashboard).
+Use the dashboard to follow OS builds and client updates, inspect boot roots,
+run an update check, and add, edit or remove clients while Fleet is running. See the [dashboard setup](pxe_fleet/DOCS.md#client-dashboard).
 
 ## Release publishing
 
@@ -136,8 +136,8 @@ separately from MicroOS system snapshots. [MicroOS architecture](https://get.ope
 
 Rebuild or load a new controller image and run `sudo systemctl restart pxe-fleet.service`
 in a maintenance window. Client OS and application update schedules continue to
-run independently of controller image updates. Restart the service to apply edits to
-`fleet.yaml`.
+run independently of controller image updates. Fleet loads changes to client settings in
+`fleet.yaml` automatically.
 
 See the [operations guide](pxe_fleet/DOCS.md) for configuration, persistence,
 updates and rollback. See [the developer guide](CONTRIBUTING.md) for tests and

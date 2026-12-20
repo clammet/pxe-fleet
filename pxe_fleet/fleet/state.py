@@ -13,6 +13,7 @@ from .boot import sd_payload
 from .sdmedia import prepare_updates
 from .storage import container_disk
 from .config import architecture, client_spec, kernel_flavor
+from .progress import phase
 from .util import atomic_write, digest, run, write_json
 
 LOG = logging.getLogger(__name__)
@@ -51,7 +52,6 @@ class Store:
                 if "alpine" not in client and client["os_storage"] != mode:
                     LOG.warning("%s: ignoring os_storage=%s; this client was created with os_storage=%s", serial, client["os_storage"], mode)
                     client["os_storage"] = mode
-                # Old roots and data are retained when clients are removed from config.
                 entry["client"] = client
                 (self.path / "appdata" / serial).mkdir(parents=True, exist_ok=True)
             self.save()
@@ -60,6 +60,35 @@ class Store:
             for client in cfg["clients"]:
                 serial = client["serial"]
                 container_disk(self.path / "appdata" / serial, client, self.state["clients"][serial]["token"])
+
+    def unregister(self, cfg, services):
+        """Withdraw access before moving data. Finish interrupted removals before reuse."""
+        with self.lock:
+            clients = self.state["clients"]
+            removals = self.state.setdefault("removals", {})
+            for serial in clients.keys() - {c["serial"] for c in cfg["clients"]}:
+                removals[serial] = f"{serial}-{time.time_ns()}"
+                del clients[serial]
+            if not removals:
+                return {}
+            self.save()
+            for serial, name in removals.items():
+                archive = self.path / "removed" / name
+                archive.mkdir(mode=0o700, parents=True, exist_ok=True)
+                boot = self.path / "tftp" / serial
+                if boot.exists():
+                    boot.rename(archive / "tftp")
+            services.exports()
+            for serial, name in removals.items():
+                services.unmount_client(serial)
+                for directory in ("generations", "appdata", "private"):
+                    source = self.path / directory / serial
+                    if source.exists():
+                        source.rename(self.path / "removed" / name / directory)
+                LOG.info("Unregistered %s, archived files under removed/%s", serial, name)
+            self.state["removals"] = {}
+            self.save()
+            return {serial: self.path / "removed" / name for serial, name in removals.items()}
 
     def root(self, serial, generation):
         return self.path / "generations" / serial / generation / "root"
@@ -105,15 +134,24 @@ class Store:
         serial = client["serial"]
         bundle = client.get("alpine", {}).get("bundle")
         if bundle and "release_url" in bundle:
+            phase("Resolving Alpine bundle")
             resolved = alpine.resolve_bundle(bundle)
             client = {**client, "alpine": {**client["alpine"], "bundle": resolved}}
         spec = client_spec(cfg, client)
         if "alpine" in client:
             spec.update(ram_tls=cfg["ram_tls"], ram_https_port=cfg["ram_https_port"])
         generation = digest({"base": fingerprint, "spec": spec})[:24]
+        phase("Checking target", generation=generation)
         with self.lock:
             entry = self.state["clients"][serial]
-            if generation in entry["failed"] or generation == self.desired(serial) or entry["pending"]:
+            if generation in entry["failed"]:
+                phase("Generation quarantined", outcome="failed")
+                return None
+            if generation == self.desired(serial):
+                phase("Already published", outcome="current")
+                return None
+            if entry["pending"]:
+                phase("Waiting for existing rollout", outcome="blocked")
                 return None
             token = entry["token"]
         final = self.root(serial, generation).parent
@@ -129,22 +167,29 @@ class Store:
         stage.mkdir(parents=True)
         try:
             root = stage / "root"
+            phase("Preparing client root", staging=str(root))
             if "alpine" in spec:
+                phase("Building Alpine root")
                 boot = alpine.build_root(root, base, alpine_base, spec, generation, token, self.path / "cache")
             else:
+                phase("Copying root filesystem")
                 run(["cp", "-a", "--reflink=auto", base, root])
                 prepare_client(root, spec, generation, token, f"/{serial}/appdata")
+                phase("Installing applications")
                 stage_applications(root, spec)
                 boot = root / "boot/firmware"
             write_json(stage / "manifest.json", {"client": client, "generation": generation, "base": fingerprint, "created": time.time()}, 0o644)
             flavor = kernel_flavor(client["model"])
             shutil.copy2(boot / ("fleet-kernel-" + flavor), boot / "fleet-kernel")
             shutil.copy2(boot / ("fleet-initrd-" + flavor), boot / "fleet-initrd")
+            phase("Preparing boot files")
             cmdline = self.root_command_line(stage, spec, generation)
             atomic_write(boot / "cmdline.txt", cmdline)
             sd_payload(boot, client, generation)
+            phase("Preparing SD updates")
             prepare_updates(root, spec)
             # A complete generation must be on disk before either NFS or TFTP sees it.
+            phase("Syncing generation to disk")
             run(["sync", "-f", stage])
             stage.rename(final)
             self.prepare_boot(serial, generation)

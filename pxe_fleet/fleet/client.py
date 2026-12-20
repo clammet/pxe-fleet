@@ -236,11 +236,14 @@ def exchange(spec, status):
     return result
 
 
-def update_apps(spec):
+def update_apps(spec, progress):
+    progress("packages")
     if apt_install(spec):
+        progress("services")
         for service in spec["apt"]["services"]:
             run(["systemctl", "restart", service], timeout=180)
     if spec["containers"]:
+        progress("containers")
         run(["podman", "auto-update", "--rollback=true", "--authfile=/appdata/.fleet/registry-auth.json"], timeout=1800)
 
 
@@ -262,6 +265,13 @@ def agent(spec, *, ready_check=healthy, update=update_apps, reboot=systemd_reboo
     error = None
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     healthy_since = None
+    update_phase = None
+    last_success = None
+
+    def progress(name):
+        nonlocal update_phase
+        update_phase = name
+
     while True:
         try:
             ready = ready_check(spec)
@@ -269,6 +279,7 @@ def agent(spec, *, ready_check=healthy, update=update_apps, reboot=systemd_reboo
             if future and future.done():
                 try:
                     future.result()
+                    last_success = time.monotonic()
                     error = None
                 except Exception as exc:
                     error = str(exc)
@@ -283,7 +294,10 @@ def agent(spec, *, ready_check=healthy, update=update_apps, reboot=systemd_reboo
             stable = bool(healthy_since and time.monotonic() - healthy_since >= 60)
             status = {"generation": spec["generation"], "boot_id": boot_id,
                       "healthy": stable and not (sd and sd.trial),
-                      "update_error": error, "updating": future is not None}
+                      "update_error": error, "updating": future is not None,
+                      "update_phase": update_phase if future or error else None,
+                      "update_age": int(time.monotonic() - last_success) if last_success is not None else None,
+                      "next_update": max(0, int(next_update - time.monotonic()))}
             if sd:
                 status["sd"] = sd.report()
             reply = exchange(spec, status)
@@ -293,7 +307,8 @@ def agent(spec, *, ready_check=healthy, update=update_apps, reboot=systemd_reboo
                 reboot(action == "tryboot")
                 time.sleep(60)
             if ready and future is None and time.monotonic() >= next_update:
-                future = executor.submit(update, spec)
+                update_phase = None
+                future = executor.submit(update, spec, progress)
                 next_update = time.monotonic() + update_interval
         except Exception:
             LOG.exception("Fleet reconciliation failed; running applications are retained")

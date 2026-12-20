@@ -8,6 +8,7 @@ import shutil
 import tempfile
 
 from . import images
+from .progress import phase
 from .util import atomic_write, capture, digest, run, write_json
 
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
@@ -115,6 +116,7 @@ def install_initramfs(root):
 
 def build_base(release, root, cache, scratch, arch="arm64"):
     ensure_emulation(arch)
+    phase("Preparing OS image")
     images.extract(images.image_file(release, cache), root, scratch)
     return update_base(release, root, arch)
 
@@ -141,8 +143,10 @@ def update_base(release, root, arch="arm64", refresh=True):
     with chroot_mounts(root):
         if refresh:
             chroot(root, "apt-get", "update", "--error-on=any")
+        phase("Upgrading OS packages")
         chroot(root, "apt-get", "-y", "-o", "Dpkg::Options::=--force-confold", "dist-upgrade")
         chroot(root, "apt-get", "-y", "--no-install-recommends", "install", *PACKAGES)
+        phase("Building boot images")
         install_initramfs(root)
         if chroot(root, "dpkg", "--print-architecture", output=True) != arch:
             raise RuntimeError(f"Expected an {arch} root image")
@@ -272,9 +276,11 @@ class Builder:
             raise RuntimeError("Prepared base cache is missing its root; repair the cache before updating")
         revision = source_revision()
         if previous:
+            phase("Checking cached packages")
             changed = needs_upgrade(previous / "root", arch)
             if not changed and current["builder"] == revision:
                 LOG.info("Reusing prepared %s base: upstream image and installed packages unchanged", arch)
+                phase("Reusing cached base")
                 yield previous / "root", current["fingerprint"]
                 return
         work = Path(tempfile.mkdtemp(prefix=".stage-", dir=directory))
@@ -282,6 +288,7 @@ class Builder:
             root = work / "root"
             if previous:
                 LOG.info("Updating cached %s OS locally; upstream image unchanged", arch)
+                phase("Copying cached base")
                 run(["cp", "-a", "--reflink=auto", previous / "root", root])
                 fingerprint = update_base(release, root, arch, refresh=False)
             else:

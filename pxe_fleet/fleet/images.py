@@ -7,6 +7,7 @@ import re
 import shutil
 import urllib.request
 
+from .progress import phase
 from .util import capture, run
 
 LATEST = {arch: f"https://downloads.raspberrypi.com/raspios_lite_{arch}_latest" for arch in ("arm64", "armhf")}
@@ -66,9 +67,11 @@ def file_hash(path):
 
 
 def image_file(release, cache):
+    phase("Downloading and verifying OS archive")
     archive = fetch_verified(release["url"], cache / (release["sha256"] + ".xz"), release["sha256"])
     image = cache / (release["sha256"] + ".img")
     if not image.exists():
+        phase("Decompressing OS image")
         temporary = image.with_suffix(".extracting")
         try:
             with lzma.open(archive) as source, temporary.open("wb") as target:
@@ -92,6 +95,7 @@ def partitions(output):
 
 
 def extract(image, root, scratch):
+    phase("Extracting OS filesystems")
     table = partitions(capture(["partx", "--raw", "--noheadings", "-o", "NR,START,SECTORS", image]))
     with ExitStack() as stack:
         for number, target, fs in ((2, root, "ext4"), (1, root / "boot/firmware", "vfat")):

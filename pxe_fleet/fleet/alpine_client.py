@@ -166,7 +166,11 @@ def main():
             LOG.warning("Could not synchronize appdata before reboot", exc_info=True)
         alpine_reboot(tryboot)
 
-    agent(spec, ready_check=healthy, update=appdata.sync, reboot=reboot, update_interval=30)
+    def sync(_spec, progress):
+        progress("sync")
+        appdata.sync()
+
+    agent(spec, ready_check=healthy, update=sync, reboot=reboot, update_interval=30)
 
 
 if __name__ == "__main__":

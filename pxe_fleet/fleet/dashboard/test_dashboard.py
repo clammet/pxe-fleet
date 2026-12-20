@@ -10,6 +10,7 @@ import unittest
 
 import yaml
 
+from ..progress import Controller
 from .__main__ import DashboardSocket, Handler, make_server
 from .config import Config, Conflict
 from .snapshot import Fleet, read_state
@@ -27,6 +28,12 @@ clients:
         environment:
           KEY: "container-secret"
 """
+
+
+def paused():
+    controller = Controller()
+    controller.status = ("paused", None, None)
+    return controller
 
 
 class DashboardTest(unittest.TestCase):
@@ -88,7 +95,7 @@ class DashboardTest(unittest.TestCase):
 
     def test_paused_dashboard_can_add_first_client_with_no_journal(self):
         self.state.unlink()
-        self.fleet.controller = lambda: ("paused", None, None)
+        self.fleet.controller = paused()
         for empty in ("", "clients: []\n"):
             with self.subTest(empty=empty):
                 self.path.write_text("server_ip: 192.0.2.10\n" + empty)
@@ -105,7 +112,7 @@ class DashboardTest(unittest.TestCase):
                 ])
 
     def test_paused_dashboard_rejects_serial_already_in_journal(self):
-        self.fleet.controller = lambda: ("paused", None, None)
+        self.fleet.controller = paused()
         self.state.write_text('{"clients": {"23456789": {}}}')
         with self.assertRaisesRegex(ValueError, "serial suffix already exists"):
             self.save({"hostname": "other", "ip": "192.0.2.22", "model": "pi4"},
@@ -155,13 +162,53 @@ class DashboardTest(unittest.TestCase):
                 server.shutdown()
                 thread.join()
 
+    def test_last_removal_and_fresh_registration(self):
+        for data in (CONFIG, json.dumps(yaml.safe_load(CONFIG))):
+            with self.subTest(data=data):
+                self.path.write_text(data)
+                self.version = self.fleet.snapshot()["version"]
+                empty = self.save({}, "remove")
+                self.assertEqual(empty["clients"], [])
+                self.assertEqual(yaml.safe_load(self.path.read_bytes())["clients"], [])
+                self.version = empty["version"]
+                added = self.save({"hostname": "replacement", "ip": "192.0.2.21", "model": "pi5"}, "add")
+                self.assertEqual(added["clients"][0]["serial"], "1234abcd")
+                self.assertNotIn("containers", yaml.safe_load(self.path.read_bytes())["clients"][0])
+
+    def test_integrated_progress_roots_and_update_projection(self):
+        controller = Controller()
+        controller.status = ("running", "192.0.2.10", None)
+        controller.version = self.version
+        self.fleet.controller = controller
+        self.fleet.storage = self.state.parent
+        old, new = "a" * 24, "b" * 24
+        root = self.state.parent / "generations" / "1234abcd"
+        (root / old / "root").mkdir(parents=True)
+        (root / new).mkdir()
+        (root / new / "root.squashfs").touch()
+        entry = dict(last_seen=100, active=old, pending=dict(generation=new, started=90),
+                     reported=dict(generation=old, updating=True, update_age=15, next_update=300,
+                                   update_phase="packages", update_error="sensitive detail"))
+        self.state.write_text(json.dumps({"clients": {"1234abcd": entry}}))
+        snapshot = self.fleet.snapshot({"action": "check"})
+        self.assertTrue(controller.check.is_set())
+        self.assertFalse(snapshot["applying"])
+        self.assertNotIn("sensitive detail", json.dumps(snapshot))
+        client, = snapshot["clients"]
+        self.assertEqual((client["last_update"], client["next_update"]), (85, 400))
+        self.assertEqual(client["pending_since"], 90)
+        active, pending = client["locations"]["roots"]
+        self.assertEqual(active["roles"], ["Active", "Reported"])
+        self.assertEqual(active["path"], str(root / old / "root"))
+        self.assertIsNone(pending["export"])
+        self.assertTrue(pending["available"])
+        self.assertTrue(self.save({"hostname": "changed"})["applying"])
+
     def test_rejected_edits_do_not_change_configuration(self):
         for fields in ({"ip": "192.0.2.10"}, {"os_storage": "ram"}, {"boot_options": ["kernel=override"]},
                        {"boot_options": ["gpu_mem=64"]}, {"containers": []}, {"sd_updates": "true"}):
             with self.subTest(fields=fields), self.assertRaises(ValueError):
                 self.save(fields)
-        with self.assertRaises(ValueError):
-            self.save({}, "remove")
         with self.assertRaises(ValueError):
             self.save({"hostname": "other", "ip": "192.0.2.22", "model": "pi4"}, "add", "deadbeef1234ABCD")
         with self.assertRaises(ValueError):
@@ -175,7 +222,7 @@ class DashboardTest(unittest.TestCase):
         config["clients"][0].update(serial=None, ip=None)
         self.path.write_text(json.dumps(config))
         fleet = Fleet(Config(self.path), lambda _: self.fail("Read state while paused"),
-                      lambda: ("paused", None, None))
+                      paused())
         snapshot = fleet.snapshot()
         self.assertEqual(snapshot["controller_status"], "paused")
         self.assertFalse(snapshot["writable"])

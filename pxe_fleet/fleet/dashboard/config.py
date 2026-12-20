@@ -78,7 +78,7 @@ def change(config, request, registered):
         client = clients[index]
         if action == "remove":
             clients.pop(index)
-            validate(config)
+            validate(config, require_client=False)
             return
     else:
         raise ValueError("Unknown client or action.")

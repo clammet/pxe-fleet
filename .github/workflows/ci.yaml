@@ -76,6 +76,23 @@ jobs:
           edit = dict(action="edit", serial=client["serial"], version=state["version"],
                       fields={"hostname": "dashboard-test"})
           headers = {"Content-Type": "application/json", "X-PXE-Dashboard": "1", "Origin": "http://localhost"}
-          assert request("POST", json.dumps(edit), headers)["clients"][0]["needs_reload"]
+          def apply(change):
+              saved = request("POST", json.dumps(change), headers)
+              for _ in range(60):
+                  current = request("GET")
+                  assert not current["reload_error"], current["reload_error"]
+                  if current["applied_version"] == saved["version"]:
+                      return current
+                  time.sleep(0.25)
+              raise AssertionError("Client change was not applied")
+
+          edited = apply(edit)
+          assert not edited["clients"][0]["needs_reload"]
+          assert edited["clients"][0]["hostname"] == "dashboard-test"
+          removed = apply(dict(action="remove", serial=client["serial"], version=edited["version"]))
+          assert removed["clients"] == [] and removed["controller_status"] == "running"
+          added = apply(dict(action="add", serial=client["serial"], version=removed["version"],
+                             profile="thermostat", fields=dict(hostname="dashboard-test", ip=client["ip"])))
+          assert added["clients"][0]["serial"] == client["serial"]
           PY
           grep -q 'hostname: dashboard-test' "$config_dir/fleet.yaml"

@@ -69,9 +69,8 @@ not a secure-boot system. Root exports are restricted to each reserved address.
 Set `os_storage` under each client **before the controller first registers it**.
 Registration stores the choice in the controller's durable state. Later changes
 are ignored with a warning; they do not migrate data, rebuild a root or reboot a
-client solely because the requested mode changed. Existing clients without the
-setting remain `nfs`. Removing and re-adding the same serial also preserves its
-original choice because client state is retained.
+client solely because the requested mode changed. Removing a registration and adding its serial again
+creates a fresh client with a new identity and storage choice.
 
 | Client setting | Default | Meaning |
 | --- | --- | --- |
@@ -341,11 +340,17 @@ readiness to the application's own service where required.
 
 The active, previous, pending and last-reported roots are retained. Other roots
 are reclaimed only after seven days without a reference. A stale report from an
-offline Pi keeps its root alive. Appdata is never garbage-collected. Removing a
-client from the configuration stops new deployments but retains its state, exports
-and data so an existing NFS-root client is not broken unexpectedly. Decommission
-the Pi before manually deleting retained client data. Low disk space blocks new
-builds and is reported in the log; running clients retain their current roots.
+offline Pi keeps its root alive. Appdata is never garbage-collected. Low disk
+space blocks new builds while running clients keep their current roots.
+
+**Power off a Pi before removing it.** Removing a client from the dashboard
+or configuration withdraws its TFTP files, NFS exports, control access and RAM
+root access. Fleet moves its generations, boot files, appdata and private files
+into `removed/<serial>-<timestamp>` under controller storage. The integrated
+Activity view and controller log show the archive location. Archives may contain
+secrets and consume disk space until you delete them. Adding the serial again
+after removal completes creates a new registration with no access to the archive.
+Use `clients: []` to remove the final client in a file editor.
 
 In NFS mode, OS rollback does not roll back appdata or APT/container registry
 versions. In RAM mode, rollback reboots and loses all runtime appdata.
@@ -365,8 +370,7 @@ With host networking, that is the host's loopback address.
 
 If the controller cannot read or validate its configuration, or cannot bind a
 configured address or port, its dashboard remains available and lists the
-problems. Correct the Fleet configuration or host networking, then restart the
-controller to start boot services. `fleet.server --validate` checks the file
+problems. Fleet retries automatically after corrections. `fleet.server --validate` checks the file
 without resolving routes and returns exit status 78 for configuration errors.
 
 For network access, use an authenticated host gateway. Set
@@ -388,8 +392,25 @@ To add or edit clients, mount the configuration directory writable so the
 dashboard can atomically replace the file. A read-only mount supports monitoring.
 In **Clients**, choose **Add client**, select a profile, and enter the Pi's
 serial, hostname, and reserved IPv4 address. You can add the first client when
-the configuration has an empty client list.
-Restart the controller after saving to apply the new configuration.
+the configuration has an empty client list. When Fleet needs the first client
+to select a server address, it starts boot services automatically after you add one.
+
+The controller checks the configuration every two seconds. A save during a build
+takes effect at the next safe stage boundary. Fleet skips publishing superseded
+builds, refreshes registrations and exports, then checks for OS updates. An
+existing pending rollout must settle before another can replace it. Changing
+the controller address or listener ports still requires a service restart.
+For external edits, replace the configuration file atomically.
+
+The controller panel shows the build stage, architecture, clients checked,
+next check, storage location and free space. **Check for updates** runs the
+normal fleet-wide OS check and can trigger client reboots. Open a client to
+inspect its build result, application updates or Alpine sync, SD trial,
+health deadline, active and pending generations, previous root, TFTP and
+application data paths. Locations are relative to the controller's filesystem
+namespace. Agent updates are sampled with health reports, so a short update can
+finish between reports. **Activity** includes build stages even if the browser
+was closed. Build details and events reset when the controller stops.
 
 ### Run a standalone dashboard
 
@@ -414,18 +435,18 @@ PYTHONPATH=pxe_fleet python3 -m fleet.dashboard --config ./fleet.yaml --state ./
 
 - The standalone dashboard defaults to loopback and port 8080.
   Use `--bind`, `--port` and `--origin` to change the listener.
-- The browser refreshes every 10 seconds. Clients with no reports are waiting.
+- The browser refreshes every three seconds. Clients with no reports are waiting.
   Reports older than two minutes appear offline. The activity view shows changes
   observed during polling and resets when the dashboard process stops.
+  Live build stages and manual checks require the integrated dashboard.
   Omit `--state` to use the editor without monitoring.
 - Add Raspberry Pi OS clients or choose the included Alpine MQTT thermostat
   profile. Match the IP address to the client's DHCP reservation. Configure the
   thermostat's private appdata separately. The editor preserves advanced settings,
-  keeps existing serial and storage values fixed, and leaves controller state and
-  client data in place if you remove a client from the config.
+  and keeps existing serial and storage values fixed. Removal has the same effect
+  as deleting a client in the configuration file.
 - Saving requires write access to the configuration directory for atomic replacement
-  and permission to preserve the file's owner and group. Restart the controller
-  during a maintenance window to load changes. If Home Stack generates the file,
+  and permission to preserve the file's owner and group. If Home Stack generates the file,
   carry the changes back to its source configuration before reprovisioning.
 
 ## Status and manual controls
@@ -452,7 +473,7 @@ In NFS mode, rebooting retains OS changes, installed application updates and
 Podman images; OS replacement retains appdata, the container disk and SSH identity.
 In RAM mode, every reboot loses all of those runtime changes and application data.
 
-Restart `pxe-fleet.service` to load edited configuration. Do not rename/delete exported
+Do not rename/delete exported
 root directories, run host-side APT against a live root, or move storage behind
 an NFS client. Normal client-side writes to an NFS-mode client's own root are expected. RAM-mode
 roots are read-only exports and are copied into client memory at boot.

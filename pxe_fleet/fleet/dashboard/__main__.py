@@ -142,7 +142,7 @@ def container_server(config, storage, controller):
     bind = os.environ.get("PXE_FLEET_DASHBOARD_BIND", "127.0.0.1")
     if not socket_path and bind == "off":
         return None
-    fleet = Fleet(Config(config), lambda _: read_state(storage / "state.json"), controller)
+    fleet = Fleet(Config(config), lambda _: read_state(storage / "state.json"), controller, storage)
     if socket_path:
         server = DashboardSocket(socket_path, Handler)
         server.fleet = fleet
@@ -169,7 +169,8 @@ def main():
     if args.demo:
         fleet = Fleet(*example(time.time()))
     else:
-        fleet = Fleet(Config(args.config), (lambda _: read_state(args.state)) if args.state else None)
+        fleet = Fleet(Config(args.config), (lambda _: read_state(args.state)) if args.state else None,
+                      storage=args.state.parent if args.state else None)
     try:
         fleet.snapshot()
     except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError, AttributeError):

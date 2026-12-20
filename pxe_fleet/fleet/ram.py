@@ -187,6 +187,8 @@ def handler(store):
                     return
                 location = store.path / "private" / client["serial"] / appdata["name"]
                 with store.lock:
+                    if store.state["clients"].get(client["serial"]) is not entry:
+                        raise ValueError("Registration changed")
                     reply = state_reply(location, appdata, update,
                                         legacy=(store.path, client["serial"], appdata["name"]))
                 if reply is None:

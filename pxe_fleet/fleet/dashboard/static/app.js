@@ -9,7 +9,7 @@ $("#home-stack").hidden = location.pathname !== "/fleet/";
 const statuses = {online: "Online", attention: "Needs attention", offline: "Offline",
                   waiting: "Waiting", unknown: "Unknown"};
 const columns = {hostname: "Client", status: "Status", ip: "IP address", model: "Model",
-                 image: "Boot image", last_seen: "Last seen"};
+                 image: "Boot image", deployment: "Deployment", last_seen: "Last seen"};
 let data, updatedAt, timer, selected, sorting = "", direction = 1, busy = false;
 let view = localStorage.getItem("view") === "grid" ? "grid" : "list";
 
@@ -51,30 +51,113 @@ function toast(message) {
 }
 
 function showConfigurationStatus() {
-  const errors = [...(data.config_errors || [])];
-  if (data.startup_error) errors.push(data.startup_error);
-  const paused = data.controller_status === "paused";
-  $("#configuration").hidden = !errors.length && !paused;
+  const errors = [...data.config_errors];
+  if (data.startup_error && !errors.length) errors.push(data.startup_error);
+  if (data.reload_error && !errors.length) errors.push(data.reload_error);
+  $("#configuration").hidden = !errors.length;
   $("#configuration-errors").replaceChildren(...errors.map(message => {
     const item = document.createElement("li");
     item.textContent = message;
     return item;
   }));
-  $("#configuration-errors").hidden = !errors.length;
-  const action = $("#configuration-action");
-  if (paused) {
-    let instruction = "Restart Fleet to start boot services.";
-    if (errors.length)
-      instruction = "Correct the Fleet configuration or host network, then restart Fleet.";
-    else if (!data.clients.length)
-      instruction = data.can_add ? "Add your first client, then restart Fleet."
-                                 : "Add a client to the Fleet configuration, then restart Fleet.";
-    action.textContent = "Fleet boot services are paused. " + instruction;
-  } else {
-    action.textContent = data.controller_status === "running"
-      ? "Fleet is using its last loaded settings. Restart Fleet after making corrections."
-      : "Correct the Fleet configuration file to restore the client view.";
+  $("#configuration-action").textContent = data.controller_status ?
+    "Fleet will retry automatically after corrections." : "Correct the configuration to restore the client view.";
+}
+
+function scheduled(timestamp) {
+  if (!timestamp) return "—";
+  const date = new Date(timestamp * 1000);
+  return date.toLocaleString(undefined, {weekday:"short", hour:"numeric", minute:"2-digit"});
+}
+
+function duration(seconds) {
+  const minutes = Math.floor(seconds / 60);
+  return minutes ? `${minutes}m ${Math.floor(seconds % 60)}s` : `${Math.floor(seconds)}s`;
+}
+
+function controller() {
+  const b = data.build;
+  const running = b?.status === "running";
+  const live = data.controller_status === "running";
+  const idle = !data.clients.length && !data.config_errors.length;
+  $("#controller").hidden = !data.controller_status && !data.storage;
+  $("#check").hidden = !live || idle || data.demo;
+  $("#check").disabled = running || data.check_queued || data.applying || !!data.reload_error;
+  const state = {running:"Running", paused:"Paused", starting:"Starting"}[data.controller_status] || "Journal";
+  const label = data.check_queued ? "Check queued" : running ? b.phase :
+    idle ? "Waiting for clients" : b?.phase || (live ? "Preparing first check" : "Boot services paused");
+  const progress = b?.total && !idle ? `${b.completed} of ${b.total} checked` : "";
+  const meta = running ? [escapeHTML(b.arch), escapeHTML(b.hostname), progress, "Started " + since(b.started)] :
+    [progress, b?.failures && `${b.failures} failed`, b?.finished && "Finished " + since(b.finished),
+     data.next_check && !idle && "Next check " + scheduled(data.next_check)];
+  $("#run").innerHTML = `<div class="eyebrow">${icon("server")} Controller <span class="badge ${live ? "online" : ""}">${state}</span></div>
+    ${data.controller_status ? `<strong class="${b?.status === "failed" && !idle ? "danger" : ""}">${escapeHTML(label)}</strong>
+      <div class="meta">${meta.filter(Boolean).join(" · ")}</div>` : "Monitoring client reports"}
+    ${running ? `<progress max="${b.total}" value="${b.completed}" aria-label="Clients checked"></progress>` : ""}`;
+  const disk = data.storage;
+  $("#disk").hidden = !disk;
+  if (disk) {
+    const gib = bytes => (bytes / 2 ** 30).toFixed(1);
+    $("#disk").innerHTML = `<div class="eyebrow">Controller storage</div>
+      <strong class="${disk.free < disk.reserve * 2 ** 30 ? "danger" : ""}">${gib(disk.free)} GiB free <small>of ${gib(disk.total)} GiB</small></strong>
+      <div class="meta"><code>${escapeHTML(disk.path)}</code> · ${disk.reserve} GiB minimum</div>`;
   }
+}
+
+const phases = {packages:"APT packages", services:"Restarting services", containers:"Podman containers", sync:"Syncing app data"};
+function appStatus(c) {
+  const step = phases[c.update_phase];
+  if (c.updating) return step || "Updating apps";
+  if (c.update_failed) return step ? `${step} failed` : "Update failed";
+  return c.last_update ? "Successful" : "No result";
+}
+
+function updateStatus(c) {
+  if (c.sd_failed) return "SD update failed";
+  if (c.trial) return "SD trial boot";
+  if (c.pending) {
+    if (c.reported === c.pending) return "Checking health";
+    return c.pending_since ? "Awaiting reboot" : "Awaiting client";
+  }
+  if (c.updating || c.update_failed) return appStatus(c);
+  if (c.active && c.reported && c.active !== c.reported) return "Awaiting reboot";
+  return c.active ? "Confirmed" : "No active root";
+}
+
+function deployment(c) {
+  const job = c.build;
+  if (c.needs_reload) return "Settings pending";
+  if (job?.status === "blocked") return "Waiting for rollout";
+  if (["queued", "running", "failed"].includes(job?.status)) return job.phase;
+  return updateStatus(c);
+}
+
+function jobDetails(c) {
+  const job = c.build;
+  if (!job) return "";
+  const timing = job.started ? duration((job.finished || data.now) - job.started) : "";
+  return `<h3>OS build · ${c.architecture}</h3>
+    <div class="job"><strong class="${job.status === "failed" ? "danger" : ""}">${escapeHTML(job.phase)}</strong>
+      <span>${timing}</span></div>
+    ${job.generation ? `<code>${escapeHTML(job.generation)}</code>` : ""}
+    ${job.status === "failed" ? "<p>Check the controller log for this build stage.</p>" : ""}`;
+}
+
+function rootDetails(c) {
+  const locations = c.locations;
+  if (!locations) return "";
+  const path = (name, value) => `<div class="path"><small>${name}</small><code>${escapeHTML(value)}</code></div>`;
+  return `<h3>Root locations</h3>
+    ${c.os_storage === "ram" ? `<p>Runs in RAM · Root ${escapeHTML(c.ram_root_size)} · Temporary app data ${escapeHTML(c.ram_data_size)}</p>` : ""}
+    ${c.build?.base ? path("Prepared base", c.build.base) : ""}
+    ${c.build?.status === "running" && c.build.staging ? path("Staging root", c.build.staging) : ""}
+    ${locations.roots.map(root => `<div class="root">
+      <strong>${root.roles.join(" · ")}</strong>
+      ${path(root.available ? "Controller" : "Missing on controller", root.path)}
+      ${root.export ? path("NFS root", (data.server ? data.server + ":" : "") + root.export) : ""}
+    </div>`).join("") || "<p>No generations published yet.</p>"}
+    ${path("TFTP directory", locations.boot)}
+    ${locations.appdata ? path(c.alpine ? "Private application data" : "Application data", locations.appdata) : ""}`;
 }
 
 async function sync(change) {
@@ -100,6 +183,7 @@ async function sync(change) {
     $("#demo").hidden = !data.demo;
     $("#server").innerHTML = icon("server") + escapeHTML(data.server || "Local config");
     showConfigurationStatus();
+    controller();
     const notes = [];
     if (!data.monitoring && !data.controller_status && !data.config_errors?.length)
       notes.push("Configuration only. Connect a controller state file with --state for live health.");
@@ -108,16 +192,19 @@ async function sync(change) {
     if (change) {
       dialog.close();
       if (change.action === "add") clearFilters();
-      if (data.demo) toast("Demo updated. Changes last until the dashboard stops.");
-      else toast("Configuration saved. Restart Fleet to apply changes.");
+      if (change.action === "check") toast("OS check queued.");
+      else toast(data.demo ? "Demo updated." : "Configuration saved.");
     }
-    const changed = data.clients.filter(c => c.needs_reload);
-    if (changed.length) notes.push("Configuration differs from controller state for " +
-      changed.map(c => c.hostname).join(", ") + ". Restart Fleet in a maintenance window to apply changes.");
+    if (data.applying && !data.reload_error)
+      notes.push(data.build?.status === "running" ? "Settings saved. Fleet will apply them when the current build step finishes." : "Applying client settings…");
+    if (data.controller_status === "paused" && !data.startup_error && !data.config_errors.length)
+      notes.push(data.clients.length ? "Starting boot services…" : "Add a client to start boot services automatically.");
+    if (!data.controller_status && data.clients.some(c => c.needs_reload))
+      notes.push("The controller journal still shows earlier client settings.");
     $("#notice").textContent = notes.join(" ");
     $("#notice").hidden = !notes.length;
     render();
-    if (dialog.open && selected) details(selected);
+    if (dialog.open && selected && window.getSelection().isCollapsed) details(selected);
     tick();
   } catch (error) {
     if (busy !== token) return;
@@ -130,6 +217,7 @@ async function sync(change) {
     if (busy === token) {
       busy = false;
       $("#refresh").disabled = false;
+      if (change?.action === "check" && data) controller();
       if ($("#submit")) $("#submit").disabled = false;
     }
   }
@@ -157,7 +245,7 @@ function render() {
     if (a.hash === (activity ? "#activity" : "#clients")) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   });
-  $("#title").textContent = activity ? "Activity" : "Client overview";
+  $("#title").textContent = activity ? "Activity" : "Fleet overview";
   document.title = (activity ? "Activity" : "Clients") + " · PXE Fleet";
   $("#add").hidden = activity || data?.can_add === false;
   $("#add").disabled = !data;
@@ -170,7 +258,7 @@ function render() {
   $("#activity").hidden = !activity;
   $("#clients").hidden = activity;
   if (activity) {
-    $("#activity").innerHTML = `<div class="intro">Changes observed while this dashboard is open · Latest 200 events</div>` +
+    $("#activity").innerHTML = `<div class="intro">Build stages and observed changes · Latest 200 events</div>` +
       (data.activity.map(e => `<div class="event"><strong>${escapeHTML(e.hostname)}</strong><span>${escapeHTML(e.message)}</span>${since(e.time)}</div>`).join("") ||
       '<div class="empty">No changes observed yet. Client health, configuration and boot changes will appear here.</div>');
     return;
@@ -186,7 +274,7 @@ function render() {
   const visible = data.clients.filter(c => (!filter || filter === c.model) && (!status || status === c.status)
     && [c.hostname, c.ip, c.serial].some(value => value.includes(query)));
   if (sorting) {
-    const value = c => sorting === "image" ? imageName(c) + c.os_storage : c[sorting];
+    const value = c => sorting === "deployment" ? deployment(c) : sorting === "image" ? imageName(c) + c.os_storage : c[sorting];
     visible.sort((a, b) => direction * (sorting === "last_seen" ? value(a) - value(b)
       : value(a).localeCompare(value(b), "en", {numeric: true})));
   }
@@ -194,12 +282,12 @@ function render() {
   $("#grid").setAttribute("aria-pressed", view === "grid");
   const rows = visible.map(c => `<tr data-id="${c.serial}">
     <td><button class="client" data-open="${c.serial}">${identity(c)}</button></td>
-    <td>${badge(c)}<span class="compact">${since(c.last_seen)}</span></td><td><code>${c.ip}</code></td><td>${model(c)}</td>
-    <td>${imageLabel(c)}</td><td>${since(c.last_seen)}</td>
+    <td>${badge(c)}<span class="compact">${escapeHTML(deployment(c))}</span></td><td><code>${c.ip}</code></td><td>${model(c)}</td>
+    <td>${imageLabel(c)}</td><td class="deployment ${c.build?.status === "failed" ? "danger" : ""}">${escapeHTML(deployment(c))}</td><td>${since(c.last_seen)}</td>
     <td>${icon("chevron")}</td></tr>`).join("");
   const grid = visible.map(c => `<button class="tile" data-id="${c.serial}" data-open="${c.serial}">
     ${identity(c)}<span>${model(c)} · <code>${c.ip}</code></span>
-    <span>${imageLabel(c)}</span><span>${badge(c)}${since(c.last_seen)}</span></button>`).join("");
+    <span>${imageLabel(c)}</span><span>${escapeHTML(deployment(c))}</span><span>${badge(c)}${since(c.last_seen)}</span></button>`).join("");
   const header = Object.entries(columns).map(([key, label]) => {
     const dir = sorting === key ? (direction > 0 ? "ascending" : "descending") : "none";
     return `<th aria-sort="${dir}"><button data-sort="${key}">${label}${icon(sorting === key ? (direction > 0 ? "up" : "down") : "sort")}</button></th>`;
@@ -241,6 +329,14 @@ for (const id of ["grid", "list"]) $("#" + id).onclick = () => {
   render();
 };
 $("#query").oninput = $("#status").onchange = $("#model").onchange = render;
+$("#check").onclick = () => {
+  show("Check for OS updates?", `<p>Fleet will check all configured clients and publish any new builds.
+    Clients may reboot when updates are ready.</p>`, cancel + '<button class="button primary" id="submit">Run check</button>');
+  $("#submit").onclick = () => {
+    $("#submit").disabled = true;
+    sync({action:"check"});
+  };
+};
 $("#refresh").onclick = () => sync();
 window.onhashchange = render;
 
@@ -274,12 +370,17 @@ function details(serial) {
     ${c.needs_reload ? "<p>The controller is still using an earlier configuration.</p>" : ""}
     ${facts([["Last seen", since(c.last_seen)], ["IP address", c.ip], ["Model", model(c)],
              ["Boot image", imageLabel(c)], ["SD updates", c.sd_updates ? "Enabled" : "Disabled"]])}
-    <h3>Rollout</h3>
+    ${jobDetails(c)}
+    <h3>Rollout · ${escapeHTML(updateStatus(c))}</h3>
+    ${c.pending_since ? `<p>Started ${since(c.pending_since)} · Health deadline ${scheduled(c.pending_since + data.timeout)}</p>` : ""}
     ${facts([["Reported", escapeHTML(c.reported)], ["Active", escapeHTML(c.active)],
              ["Pending", escapeHTML(c.pending)], ["Previous", escapeHTML(c.previous)],
              ["Failed generations", String(c.failed)]])}
-    ${c.updating ? "<p>Application update in progress</p>" : ""}
+    <h3>${c.alpine ? "Application data sync" : "Application updates"}</h3>
+    ${facts([["Last report", escapeHTML(appStatus(c))],
+             ["Last success", c.last_update ? since(c.last_update) : "—"], ["Next attempt", scheduled(c.next_update)]])}
     ${c.trial ? "<p>SD trial boot in progress</p>" : ""}
+    ${rootDetails(c)}
     ${c.boot_options.length ? `<h3>Boot options</h3><pre>${escapeHTML(c.boot_options.join("\n"))}</pre>` : ""}`,
     data.writable ? `<button class="link danger" id="remove">Remove client</button>
      <button id="edit" class="button primary">${icon("edit")}Edit client</button>` : "");
@@ -292,8 +393,10 @@ function details(serial) {
 
 function remove(c) {
   const version = data.version;
-  show("Remove client?", `<p>Remove <strong>${escapeHTML(c.hostname)}</strong> from the configuration?
-    Fleet retains its state and data. This stops new deployments once the controller reloads.</p>`,
+  const impact = data.demo ? "This only changes the demo." :
+    "Power it off first. Fleet will withdraw boot and network access, unregister this serial and archive its files under <code>removed/</code>. Adding it again creates a fresh client." +
+    (data.controller_status ? " The Activity tab will show the archive location." : "");
+  show("Remove client?", `<p>Remove <strong>${escapeHTML(c.hostname)}</strong> from the configuration?</p><p>${impact}</p>`,
     cancel + '<button class="button red" id="submit">Remove client</button>');
   $("#submit").onclick = () => {
     $("#submit").disabled = true;
@@ -336,7 +439,7 @@ function edit(c) {
     f.ram_data_size.value = c?.ram_data_size || (alpine ? data.thermostat.ram_data_size : "10%");
     if (!c) f.boot_options.value = alpine ? data.thermostat.boot_options.join("\n") : "";
     $("#hint").textContent = (alpine && !c ? "Uses the thermostat release bundle. Provision the private config.toml separately. " : "")
-      + (data.demo ? "Demo changes are temporary." : "Match the DHCP reservation. Restart Fleet to apply saved changes.");
+      + (data.demo ? "Demo changes are temporary." : "Match the DHCP reservation. Fleet will apply changes and check for OS updates automatically.");
     storage();
   }
   if (!c) f.profile.onchange = profile;
@@ -359,15 +462,17 @@ function edit(c) {
 }
 $("#add").onclick = () => edit(null);
 $("#help").onclick = () => show("Dashboard help", `
-  <h3>Monitoring</h3><p>Fleet reports are checked every 10 seconds. Online clients passed their last health check.
+  <h3>Monitoring</h3><p>This view refreshes every 3 seconds. Online clients passed their last health check.
   An unconfirmed health check or update error needs attention. After two minutes without a report a client appears offline.
   Waiting clients have never reported.</p>
   <h3>Configuration</h3><p>Choose Add client to register a Pi. Select an existing client to inspect its boot generations or edit it.
   Storage and serial are fixed after creation.
-  Update DHCP reservations separately. Restart the Fleet controller during a maintenance window to apply configuration changes.</p>
+  Update DHCP reservations separately. The controller applies changes automatically and checks affected builds.
+  A published generation still needs a healthy client report before it becomes active.</p>
+  <h3>OS checks</h3><p>Check for updates runs the normal build and rollout process for all clients. Changed images can trigger client reboots.</p>
   ${data?.demo ? "<p>Demo mode uses simulated reports. Your edits disappear when the dashboard process stops.</p>" : ""}`);
 
 render();
 sync();
 setInterval(tick, 1000);
-setInterval(() => sync(), 10000);
+setInterval(() => sync(), 3000);
