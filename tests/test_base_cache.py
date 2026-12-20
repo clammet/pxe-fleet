@@ -6,8 +6,26 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from fleet.build import Builder, source_revision
+from fleet.build import Builder, ensure_emulation, source_revision
 from fleet.util import digest
+
+
+class EmulationTests(unittest.TestCase):
+    def test_registered_elf_match_includes_arm_machine_and_allows_pie(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("fleet.build.platform.machine", return_value="x86_64"):
+            register = Path(tmp) / "register"
+            register.touch()
+            for arch, bits, cpu, other in (("armhf", 1, 40, 3), ("arm64", 2, 183, 62)):
+                with self.subTest(arch=arch), patch("fleet.build.Path", return_value=Path(tmp)):
+                    ensure_emulation(arch)
+                    # binfmt_misc stops at a raw NUL before decoding escapes.
+                    rule = register.read_bytes().split(b"\0", 1)[0]
+                    magic, mask = (v.replace(rb"\x00", b"\0") for v in rule.split(b":")[4:6])
+                    self.assertEqual((len(magic), len(mask)), (20, 20))
+                    for kind, machine, expected in ((2, cpu, True), (3, cpu, True), (3, other, False)):
+                        header = b"\x7fELF" + bytes([bits, 1, 1, 3]) + bytes(8) + bytes([kind, 0, machine, 0])
+                        matches = all((x ^ y) & m == 0 for x, y, m in zip(header, magic, mask))
+                        self.assertEqual(matches, expected)
 
 
 class BuilderRevisionTests(unittest.TestCase):

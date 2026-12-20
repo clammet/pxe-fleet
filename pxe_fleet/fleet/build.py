@@ -55,12 +55,22 @@ def ensure_emulation(arch="arm64"):
     # Register only our interpreter, with F so it remains available inside chroots.
     target = {"arm64": "aarch64", "armhf": "arm"}[arch]
     entry = path / ("pxe-fleet-" + target)
-    if not entry.exists():
-        interpreter = f"/usr/bin/qemu-{target}-static"
-        magic = b"\x7fELF" + (b"\x02" if arch == "arm64" else b"\x01") + b"\x01\x01" + b"\x00" * 9 + b"\x02\x00" + (b"\xb7\x00" if arch == "arm64" else b"\x28\x00")
-        mask = b"\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff"
-        with (path / "register").open("wb") as handle:
-            handle.write(b":pxe-fleet-" + target.encode() + b":M::" + magic + b":" + mask + b":" + interpreter.encode() + b":F")
+    interpreter = f"/usr/bin/qemu-{target}-static"
+    elf_class, machine = (2, 183) if arch == "arm64" else (1, 40)
+    prefix = b"\x7fELF" + bytes((elf_class, 1, 1))
+    if entry.exists():
+        # Only replace Fleet's old truncated registration, which also matched
+        # non-ARM executables of the same ELF class.
+        lines = entry.read_text().splitlines()
+        if f"interpreter {interpreter}" not in lines or f"magic {prefix.hex()}" not in lines:
+            return
+        entry.write_text("-1")
+    # binfmt_misc stops parsing at a literal NUL. Escape both fields so the
+    # kernel checks e_machine and accepts ET_EXEC and ET_DYN (PIE).
+    magic = prefix + bytes(9) + bytes((2, 0, machine, 0))
+    mask = b"\xff" * 7 + b"\x00" + b"\xff" * 8 + b"\xfe\xff\xff\xff"
+    rule = b":".join((b"", entry.name.encode(), b"M", b"", magic, mask, interpreter.encode(), b"F"))
+    (path / "register").write_bytes(rule.replace(b"\x00", rb"\x00"))
 
 
 @contextmanager

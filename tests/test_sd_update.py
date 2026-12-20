@@ -73,6 +73,7 @@ class SDUpdateTests(unittest.TestCase):
     def test_install_only_changes_inactive_slot_and_commit_only_selector(self):
         recovery, active = self.part_hash(1), self.part_hash(2)
         with self.card(None, self.identity, True) as card:
+            self.assertEqual(card.selector_size, SECTOR)
             card.install(self.archive, self.description, 3)
             self.assertEqual(card.active(), 2)
             self.assertEqual(card.revision(3), self.new["revision"])
@@ -88,6 +89,30 @@ class SDUpdateTests(unittest.TestCase):
         self.assertEqual(before[:offset], after[:offset])
         self.assertEqual(before[offset+SECTOR:], after[offset+SECTOR:])
         self.assertEqual(after[offset:offset+SECTOR], selector(3))
+
+    def test_compact_selector_swaps_slots_with_one_full_sector_write(self):
+        identity = {k: self.identity[k] for k in ("format", "card_id", "model", "serial")}
+        media.make_image(self.files, identity, self.image, compact_selector=True)
+        trial = {**self.identity, "partition": 3, "tryboot": True}
+        with self.card(None, trial, True) as card:
+            self.assertEqual(card.active(), 2)
+            self.assertEqual(card.selector_size, 64)
+            original = card.recovery.file("AUTOBOOTTXT")
+            with patch("fleet.sdclient.write_at", wraps=sdclient.write_at) as write:
+                self.assertTrue(card.commit(3, self.old["revision"]))
+                write.assert_called_once_with(card.stream, card.selector_offset,
+                                              selector(3, compact=True).ljust(SECTOR, b"\0"))
+        with self.card(None, trial, True) as card:
+            self.assertEqual(card.active(), 3)
+            committed = card.recovery.file("AUTOBOOTTXT")
+            self.assertEqual(committed, b"[all]\ntryboot_a_b=1\nboot_partition=3\n[tryboot]\nboot_partition=2\n")
+            # Power loss between the two partition numbers must not authorize a write.
+            torn = original[:original.index(b"[tryboot]")] + committed[committed.index(b"[tryboot]"):]
+            sdclient.write_at(card.stream, card.selector_offset, torn)
+            with patch("fleet.sdclient.write_at") as write:
+                with self.assertRaisesRegex(ValueError, "selector is damaged"):
+                    card.commit(3, self.old["revision"])
+                write.assert_not_called()
 
     def test_reject_active_slot_wrong_identity_and_corrupt_payload(self):
         with self.card(None, self.identity, True) as card:

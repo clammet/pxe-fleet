@@ -10,16 +10,19 @@ IMAGE_BYTES = 256 * 1024**2
 STARTS = {part: 2048 + (part - 1) * SLOT_BYTES // SECTOR for part in (1, 2, 3)}
 
 
-def selector(active):
+def selector(active, *, compact=False):
     if active not in (2, 3):
         raise ValueError("Invalid active SD slot")
-    text = f"[all]\ntryboot_a_b=1\nboot_partition={active}\n[tryboot]\nboot_partition={5-active}\n#"
-    return (text + " " * (SECTOR - len(text) - 1) + "\n").encode()
+    text = f"[all]\ntryboot_a_b=1\nboot_partition={active}\n[tryboot]\nboot_partition={5-active}\n".encode()
+    if compact:
+        return text
+    # Preserve the exact on-disk format expected by existing v2 agents.
+    return (text + b"#").ljust(SECTOR - 1) + b"\n"
 
 
 def selected(data):
     for part in (2, 3):
-        if data == selector(part):
+        if data == selector(part, compact=len(data) < SECTOR):
             return part
     raise ValueError("SD selector is damaged or belongs to another layout")
 
@@ -110,14 +113,14 @@ class Fat:
             raise ValueError("Short FAT file")
         return b"".join(chunks)
 
-    def selector_offset(self):
+    def selector_region(self):
         cluster, size = self.locate("AUTOBOOTTXT")
-        if size != SECTOR:
-            raise ValueError("Selector must occupy exactly one preallocated sector")
+        if size not in (len(selector(2, compact=True)), SECTOR):
+            raise ValueError("Unexpected SD selector file size")
         offsets = list(self.chain(cluster, 1))
         if len(offsets) != 1 or offsets[0] % SECTOR:
             raise ValueError("Selector is not sector aligned")
-        return offsets[0]
+        return offsets[0], size
 
     def metadata(self, name="SLOT    ID "):
         value = json.loads(self.file(name))

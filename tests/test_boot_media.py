@@ -143,18 +143,52 @@ nfs_mount_root_impl() {
             self.assertEqual(fetch.call_count, first_count + 1)
             self.assertEqual((directory / names[0]).read_bytes(), b"verified-over-https")
 
+    def pi2_files(self, work, options=()):
+        for name in media.firmware_names("pi2"):
+            (work / name).write_bytes(name.encode())
+        (work / "bootcode.bin").write_bytes(b"prefix\0BOOT_UART=0\0suffix")
+        (work / "u-boot.bin").write_bytes(b"loader")
+        return media.slot_files(work, work / "u-boot.bin", "pi2", "1234abcd", "192.0.2.1", options)
+
+    def test_pi2_recovery_uart_respects_override_and_checks_firmware(self):
+        identity = {"model": "pi2", "serial": "1234abcd", "card_id": "a" * 32, "format": 2}
+        with tempfile.TemporaryDirectory() as tmp:
+            files, _ = self.pi2_files(Path(tmp), ["enable_uart=0"])
+            recovery = media.recovery_files(files, identity)
+            self.assertNotIn(b"uart_2ndstage=1", recovery["config.txt"])
+            self.assertEqual(recovery["bootcode.bin"], files["bootcode.bin"])
+            files, _ = self.pi2_files(Path(tmp))
+            for invalid in (b"no setting", b"BOOT_UART=0\0BOOT_UART=1"):
+                with self.assertRaises(ValueError):
+                    media.recovery_files({**files, "bootcode.bin": invalid}, identity)
+
     @unittest.skipUnless(all(shutil.which(tool) for tool in ("mkfs.fat", "mcopy", "mkimage")), "Linux SD image tools not installed")
     def test_real_fat_image_extracts_identical_boot_script(self):
-        from fleet.sd_layout import Fat, SECTOR, STARTS
+        from fleet.sd_layout import Fat, SECTOR, STARTS, selected
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            script = media.script_image(media.boot_script("pi4", "1234abcd", "192.0.2.1"), "pi4")
-            identity = {"format": 2, "card_id": "a" * 32, "serial": "1234abcd", "model": "pi4"}
-            files = {"boot.scr": script, "slot.id": b'{"format":2}'}
-            media.make_image(files, identity, work / "boot.img")
+            identity = {"format": 2, "card_id": "a" * 32, "serial": "1234abcd", "model": "pi2"}
+            files, metadata = self.pi2_files(work)
+            script = files["boot.scr"]
+            self.assertEqual(media.make_image(files, identity, work / "boot.img"), 64)
+            self.assertEqual((work / "bootcode.bin").read_bytes(), b"prefix\0BOOT_UART=0\0suffix")
             for part in (1, 2, 3):
                 with (work / "boot.img").open("rb") as stream:
-                    self.assertEqual(Fat(stream, STARTS[part] * SECTOR).file("BOOT    SCR"), script)
+                    fat = Fat(stream, STARTS[part] * SECTOR)
+                    if part == 1:
+                        selector = fat.file("AUTOBOOTTXT")
+                        self.assertEqual(len(selector), 64)
+                        self.assertEqual(selected(selector), 2)
+                    else:
+                        with self.assertRaises(FileNotFoundError):
+                            fat.locate("AUTOBOOTTXT")
+                    self.assertEqual(fat.file("BOOT    SCR"), script)
+                    self.assertEqual(fat.locate("BOOTCODEBIN")[0], fat.root + 1)
+                    code = fat.file("BOOTCODEBIN")
+                    self.assertEqual(code, b"prefix\0BOOT_UART=1\0suffix" if part == 1 else b"prefix\0BOOT_UART=0\0suffix")
+                    self.assertIn(b"uart_2ndstage=1", fat.file("CONFIG  TXT").splitlines())
+                    self.assertEqual(fat.metadata()["files"]["bootcode.bin"], hashlib.sha256(code).hexdigest())
+                    self.assertEqual(fat.metadata()["revision"] == metadata["revision"], part != 1)
             subprocess.run(["mcopy", "-i", str(work / "boot.img") + "@@1048576", "::/boot.scr", str(work / "extracted.scr")], check=True)
             self.assertEqual((work / "extracted.scr").read_bytes(), script)
             subprocess.run(["mkimage", "-l", str(work / "extracted.scr")], check=True, stdout=subprocess.PIPE)

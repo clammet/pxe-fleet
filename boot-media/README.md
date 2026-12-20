@@ -64,6 +64,13 @@ matching the controller's normalization. Each card is bound to that serial; movi
 it to another board produces a diagnostic and retries instead of booting another
 client's filesystem.
 
+**Pi 2 upgrade order.** Build and publish the network OS with the updated Fleet
+agent before using a new Pi 2 card. New Pi 2 cards use a 64-byte `autoboot.txt`
+to avoid an intermittent stall before U-Boot. Older agents require a 512-byte
+file. The updated agent supports both sizes and keeps the original file length
+when switching slots. Reflash older Pi 2 cards to get the shorter file.
+Other models retain the 512-byte default unless you pass `--compact-selector`.
+
 The result is `boot-media/out/1234abcd-pi4/boot.img`, a 256 MiB MBR disk image with
 three 64 MiB FAT32 partitions: recovery/selector, slot A and slot B. Both slots
 initially contain the same loader. The remainder is unused. **Earlier
@@ -71,7 +78,8 @@ single-partition cards need a one-time reflash with this format.** The agent
 never repartitions a deployed card. The directory also contains:
 
 - `boot.img.sha256`: checksum of the complete image.
-- `sd/`: initial files shared by the boot slots (card identity/selector are added to recovery).
+- `sd/` contains the initial A/B slot files. Recovery also has the card identity,
+  selector and, on Pi 2, the early UART setting described below.
 - `boot.cmd`: readable loader source, corresponding to `sd/boot.scr`.
 - `metadata.json`: firmware commit, loader version, addresses and file hashes.
 - `uboot.config`, `COPYING`, `UBOOT-LICENSING`: build settings and licensing.
@@ -113,9 +121,10 @@ Updates are automatic by default on format-v2 cards:
    normal boot selection. The new slot boots the target OS via the existing
    network manifest. The SD trial must pass before the OS rollout is confirmed.
 5. After applications remain healthy for 60 seconds and the controller still
-   selects that OS, the agent commits the slot. This changes one preallocated
-   512-byte `autoboot.txt` data sector, without allocating files or modifying FAT
-   directory entries. No routine filesystem mounts or SD writes are needed.
+   selects that OS, the agent commits the slot. Both selector sizes occupy a
+   dedicated data sector. The agent writes the full 512 bytes, zeroing any
+   space beyond the end of the file. It leaves FAT directory entries and
+   allocation tables untouched.
 
 A changed boot payload normally costs one 64 MiB slot write and one 512-byte
 selector commit. Update state lives in the protected `.fleet` directory on
@@ -189,3 +198,39 @@ RAM clients store the SD transaction journal on the controller using signed HTTP
 rather than volatile appdata. The controller must be reachable to stage/confirm an
 SD update, but running applications do not depend on NFS or this journal service.
 See [client storage mode](../pxe_fleet/DOCS.md#client-storage-mode) for the settings.
+
+### Pi 2 hangs before the U-Boot banner
+
+New Pi 2 cards enable [early UART output from `bootcode.bin`](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html#bootcode-bin-uart-enable)
+on the recovery partition and [`uart_2ndstage=1`](https://www.raspberrypi.com/documentation/computers/config_txt.html#uart_2ndstage)
+for firmware logs in all three partitions. The builder changes the embedded
+`BOOT_UART` setting only in the local recovery copy. **Reflash the complete
+image** to get the earliest output on an existing card. Automatic updates
+only change the A/B slots. To skip firmware logging when the pins are in use,
+prepare the card with `--boot-option enable_uart=0` and include `enable_uart=0`
+in the client's `boot_options`.
+
+1. With the Pi off, connect a [3.3 V USB UART adapter](https://www.raspberrypi.com/documentation/computers/configuration.html#configure-uarts)
+   to physical pin 6 (GND) and pin 8 (Pi TX/GPIO14 to adapter RX).
+   Leave adapter power and TX disconnected for a receive-only trace.
+2. Open the port at **115200 8N1**, no flow control, before powering on.
+   Capture a successful cold start and a failed one with timestamps.
+3. Compare the last lines. The ROM must read and run `bootcode.bin` before
+   the first serial output. If a known working serial connection stays silent,
+   investigate the initial SD read and power-up. If firmware logs appear, check
+   which partition and files it reached, especially `start.elf` and `u-boot.bin`.
+   The 10-second retries start only after U-Boot is running.
+
+#### A pause after reading autoboot.txt
+
+The firmware reads [`autoboot.txt`](https://www.raspberrypi.com/documentation/computers/config_txt.html#autoboottxt)
+from partition 1 to select the next boot partition. On a Pi 2, a long pause
+after `Read File: autoboot.txt, 512 (bytes)` was resolved by removing the
+trailing padding comment. A freshly prepared Pi 2 card should report a 64-byte
+read, promptly read `config.txt`, then report `boot-part: 2`. After an A/B
+update the selected partition can also be 3.
+
+Keep the selector in place. In a Pi 2 test without it, the firmware reported
+`boot-part: 0` and U-Boot failed to load its script with
+`Can't set block device`. Selecting partition 1 explicitly loads recovery
+but prevents managed A/B updates.

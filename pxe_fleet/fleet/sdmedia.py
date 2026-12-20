@@ -94,17 +94,29 @@ def slot_files(firmware, loader, model, serial, server, options=()):
     files["u-boot.bin"] = loader.read_bytes()
     if not files["u-boot.bin"]:
         raise ValueError("Empty U-Boot binary")
+    # The firmware reads this before handing off to U-Boot. Keep diagnostics
+    # enabled across slot updates unless the board uses the pins for other I/O.
+    uart = next((opt for opt in reversed(options) if opt.startswith("enable_uart=")), "enable_uart=1")
+    debug = model == "pi2" and uart == "enable_uart=1"
     files["config.txt"] = (
         f"[all]\nkernel=u-boot.bin\narm_64bit={int(model not in ('pi1', 'pi2'))}\n"
         "auto_initramfs=0\ncmdline=uboot-cmdline.txt\nenable_uart=1\ngpu_mem=32\n"
+        + ("uart_2ndstage=1\n" if debug else "")
         + "".join(option + "\n" for option in options)).encode()
     files["uboot-cmdline.txt"] = b"\n"
     files["boot.scr"] = script_image(boot_script(model, serial, server), model)
+    metadata = mark_slot(files, model, serial)
+    return files, metadata
+
+
+def mark_slot(files, model, serial):
+    """Refresh the slot identity after all firmware settings have been applied."""
+    files.pop("slot.id", None)
     metadata = {"format": FORMAT, "model": model, "serial": serial,
                 "files": {name: hashlib.sha256(data).hexdigest() for name, data in sorted(files.items())}}
     metadata["revision"] = digest(metadata)
     files["slot.id"] = canonical(metadata) + b"\n"
-    return files, metadata
+    return metadata
 
 
 def make_fat(files, destination):
@@ -120,7 +132,12 @@ def make_fat(files, destination):
             path.write_bytes(data)
         for path in sorted(card.rglob("*"), reverse=True):
             os.utime(path, (EPOCH, EPOCH))
-        for path in sorted(card.iterdir()):
+        # Keep the ROM's bootcode contiguous at the start of the data area
+        # and the firmware's short names in the first root directory sector.
+        early = ("bootcode.bin", "autoboot.txt", "config.txt", "start.elf", "fixup.dat",
+                 "start4.elf", "fixup4.dat", "u-boot.bin")
+        order = {name: i for i, name in enumerate(early)}
+        for path in sorted(card.iterdir(), key=lambda p: (order.get(p.name, len(order)), p.name)):
             subprocess.run(["mcopy", "-m", "-s", "-i", str(destination), str(path), "::/"], check=True)
     with destination.open("rb") as stream:
         # Refuse malformed/oversized slot metadata while still in private staging.

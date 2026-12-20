@@ -105,10 +105,11 @@ def extract(image, root, scratch):
             run(["mount", "-t", fs, "-o", "ro,noload" if fs == "ext4" else "ro", loop, mount])
             stack.callback(run, ["umount", mount])
             target.mkdir(parents=True, exist_ok=True)
-            # SELinux labels belong to the controller host, not the client image.
-            # Preserve other xattrs, including Linux file capabilities.
+            # Keep host SELinux labels and preserve client file capabilities.
+            # An explicit xattr filter replaces rsync's default system.* exclusion.
+            # Leave POSIX ACLs to -A instead of copying their raw xattrs too.
             run([
                 "rsync", "-aHAX", "--numeric-ids",
-                "--filter=-x security.selinux",
+                "--filter=-x security.selinux", "--filter=-x system.*",
                 f"{mount}/", f"{target}/",
             ])

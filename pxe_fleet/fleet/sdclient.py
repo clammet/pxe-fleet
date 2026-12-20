@@ -82,10 +82,10 @@ class Card:
         marker = self.recovery.metadata("FLEET   ID ")
         if marker != {k: identity[k] for k in ("format", "card_id", "model", "serial")}:
             raise ValueError("SD card marker/serial does not match this boot")
-        self.selector_offset = self.recovery.selector_offset()
+        self.selector_offset, self.selector_size = self.recovery.selector_region()
 
     def active(self):
-        return selected(read_at(self.stream, self.selector_offset, SECTOR))
+        return selected(read_at(self.stream, self.selector_offset, self.selector_size))
 
     def revision(self, part):
         if part not in STARTS:
@@ -138,7 +138,8 @@ class Card:
             return False
         # No FAT allocation/directory changes: only one preallocated data sector.
         # The immutable recovery files remain available if this sector tears.
-        write_at(self.stream, self.selector_offset, selector(part))
+        data = selector(part, compact=self.selector_size < SECTOR)
+        write_at(self.stream, self.selector_offset, data.ljust(SECTOR, b"\0"))
         sync(self.stream)
         if self.active() != part:
             raise OSError("SD selector read-back verification failed")
