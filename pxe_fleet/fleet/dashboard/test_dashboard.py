@@ -16,6 +16,7 @@ from ..ram import state_reply
 from .__main__ import DashboardSocket, Handler, make_server
 from .config import Config, Conflict
 from .snapshot import Fleet, read_state
+from .rollout import rollout
 
 CONFIG = """\
 server_ip: 192.0.2.10
@@ -298,6 +299,117 @@ class DashboardTest(unittest.TestCase):
         self.path.write_text(CONFIG)
         self.assertEqual(fleet.snapshot()["config_errors"], [])
         self.assertFalse(fleet.snapshot()["monitoring"])
+
+    def sd_package(self, generation, revision):
+        root = self.state.parent / "generations" / "1234abcd" / generation / "root"
+        index = root / "usr/lib/pxe-fleet/sd-updates/index.json"
+        index.parent.mkdir(parents=True)
+        index.write_text(json.dumps({"pi4": {"revision": revision, "private": "hidden-index"}}))
+        return root.parent
+
+    def test_sd_rollout_observed_without_browser_requests(self):
+        generation, current, target = "a" * 24, "b" * 64, "c" * 64
+        self.sd_package(generation, target)
+        fleet = Fleet(Config(self.path), storage=self.state.parent, state_path=self.state)
+        entry = dict(pending=dict(generation=generation, started=None))
+        sd = dict(model="pi4", revision=current, partition=2, card_id="hidden-card")
+        report = dict(boot_id="first", generation=generation, sd=sd, healthy=False)
+        with DashboardSocket(str(self.path.with_name("dashboard.sock")), Handler) as server:
+            server.fleet = fleet
+
+            def sample():
+                update = self.state.with_suffix(".tmp")
+                update.write_text(json.dumps({"clients": {"1234abcd": entry}}))
+                update.replace(self.state)
+                server.next_check = 0
+                server.service_actions()
+                return fleet.previous["1234abcd"]["rollout"]["stage"]
+
+            self.assertEqual(sample(), "waiting")
+            entry.update(last_seen=time.time(), reported=report)
+            entry["pending"]["started"] = entry["last_seen"]
+            self.assertEqual(sample(), "sd_needed")
+            count = len(fleet.events)
+            self.assertEqual(sample(), "sd_needed")
+            self.assertEqual(len(fleet.events), count)
+            report["healthy"] = True
+            self.assertEqual(sample(), "sd_update")
+            pending = dict(generation=generation, boot_id="first", revision=target, slot=3)
+            entry["sd_journal"] = dict(card_id="hidden-card", state=dict(pending=pending, secret="hidden-state"))
+            self.assertEqual(sample(), "staged")
+            report.update(boot_id="second", healthy=False)
+            sd.update(partition=3, trial=True, revision=target)
+            self.assertEqual(sample(), "trial")
+            self.assertEqual(fleet.previous["1234abcd"]["status"], "waiting")
+            sd.update(trial=False, tryboot=True)
+            entry.update(active=generation, pending=None)
+            report["healthy"] = True
+            self.assertEqual(sample(), "confirmed")
+
+        snapshot = fleet.snapshot()
+        client, = snapshot["clients"]
+        self.assertEqual(client["rollout"]["slot"], 3)
+        self.assertEqual(client["status"], "online")
+        self.assertGreater(len(snapshot["activity"]), count)
+        self.assertNotIn("hidden-", json.dumps(snapshot))
+
+    def test_sd_update_requires_matching_card_boot_and_package(self):
+        generation, target = "a" * 24, "b" * 64
+        self.sd_package(generation, target)
+        client = self.fleet.snapshot()["clients"][0]
+        sd = dict(model="pi4", revision="c" * 64, partition=2, card_id="card")
+        report = dict(boot_id="boot", generation=generation, sd=sd, healthy=True)
+        pending = dict(generation=generation, revision=target, slot=3, boot_id="boot")
+        journal = dict(card_id="card", state=dict(pending=pending))
+        entry = dict(active=generation, reported=report, sd_journal=journal)
+
+        def stage():
+            return rollout(client, entry, self.state.parent)["stage"]
+
+        self.assertEqual(stage(), "staged")
+        for field, value in (("slot", 2), ("boot_id", "older"), ("generation", "e" * 24), ("revision", "f" * 64)):
+            journal["state"]["pending"] = {**pending, field: value}
+            self.assertEqual(stage(), "sd_update")
+        journal["state"]["pending"] = pending
+        journal["card_id"] = "other"
+        self.assertEqual(stage(), "sd_update")
+        sd["failed_generation"] = generation
+        self.assertEqual(stage(), "sd_failed")
+        entry["sd_retry"] = 1
+        self.assertEqual(stage(), "retry")
+        del sd["failed_generation"]
+        client["sd_updates"] = False
+        self.assertEqual(stage(), "confirmed")
+        client["sd_updates"] = True
+        sd["revision"] = target
+        self.assertEqual(stage(), "confirmed")
+        del report["sd"]
+        self.assertEqual(stage(), "confirmed")
+
+    def test_reboot_deferral_and_storage_transition(self):
+        old, new = "a" * 24, "b" * 24
+        client = self.fleet.snapshot()["clients"][0]
+        report = dict(generation=old, healthy=True, updating=True)
+        entry = dict(active=old, pending=dict(generation=new, started=None), reported=report)
+
+        def stage():
+            return rollout(client, entry, self.state.parent)["stage"]
+
+        self.assertEqual(stage(), "busy")
+        report["updating"] = False
+        self.assertEqual(stage(), "contact")
+        entry["pending"]["started"] = time.time()
+        self.assertEqual(stage(), "reboot")
+        for generation, mode in ((old, "nfs"), (new, "ram")):
+            directory = self.sd_package(generation, "d" * 64)
+            (directory / "manifest.json").write_text(json.dumps({"client": {"os_storage": mode}}))
+        report["sd"] = dict(model="pi4", revision="c" * 64)
+        self.assertEqual(stage(), "storage")
+        report.update(generation=new, healthy=False)
+        self.assertEqual(stage(), "sd_needed")
+        entry["pending"] = None
+        del report["sd"]
+        self.assertEqual(stage(), "return")
 
     def test_state_projection_health_transitions_and_secrets(self):
         report = dict(generation="a" * 24, healthy=True, nonce="private-nonce")

@@ -4,6 +4,7 @@ import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import IPv4Address
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -15,7 +16,7 @@ import yaml
 
 from .config import Config, Conflict
 from .demo import example
-from .snapshot import Fleet, read_state
+from .snapshot import Fleet
 
 STATIC = Path(__file__).with_name("static")
 CONTAINER_PORT = 8110
@@ -95,6 +96,36 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+class Monitor:
+    """Observe journal changes while the browser is closed, on either listener."""
+    last_change = None
+    next_check = 0
+
+    def service_actions(self):
+        super().service_actions()
+        now = time.monotonic()
+        if now < self.next_check or not self.fleet.state_path:
+            return
+        self.next_check = now + 1
+        if self.fleet.controller and self.fleet.controller.status[0] != "running":
+            return
+        try:
+            info = self.fleet.state_path.stat()
+            change = (info.st_ino, info.st_mtime_ns)
+            if change != self.last_change:
+                snapshot = self.fleet.snapshot()
+                if snapshot["monitoring"]:
+                    self.last_change = change
+        except FileNotFoundError:
+            pass  # The controller may still be starting.
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError):
+            logging.warning("Cannot sample Fleet activity. Check configuration and state.")
+
+
+class DashboardHTTP(Monitor, ThreadingHTTPServer):
+    pass
+
+
 def make_server(fleet, bind, port, origin=None):
     bind = IPv4Address(bind)
     if not bind.is_loopback:
@@ -109,7 +140,7 @@ def make_server(fleet, bind, port, origin=None):
     else:
         hosts = [str(bind), "localhost"]
         origins = {}
-    server = ThreadingHTTPServer((str(bind), port), Handler)
+    server = DashboardHTTP((str(bind), port), Handler)
     if not origins:
         hosts = [f"{host}:{server.server_port}" if server.server_port != 80 else host for host in hosts]
         origins = {host: f"http://{host}" for host in hosts}
@@ -119,7 +150,7 @@ def make_server(fleet, bind, port, origin=None):
     return server
 
 
-class DashboardSocket(ThreadingMixIn, UnixStreamServer):
+class DashboardSocket(Monitor, ThreadingMixIn, UnixStreamServer):
     daemon_threads = True
     origins = {"localhost": "http://localhost"}
 
@@ -142,7 +173,7 @@ def container_server(config, storage, controller):
     bind = os.environ.get("PXE_FLEET_DASHBOARD_BIND", "127.0.0.1")
     if not socket_path and bind == "off":
         return None
-    fleet = Fleet(Config(config), lambda _: read_state(storage / "state.json"), controller, storage)
+    fleet = Fleet(Config(config), controller=controller, storage=storage, state_path=storage / "state.json")
     if socket_path:
         server = DashboardSocket(socket_path, Handler)
         server.fleet = fleet
@@ -169,7 +200,7 @@ def main():
     if args.demo:
         fleet = Fleet(*example(time.time()))
     else:
-        fleet = Fleet(Config(args.config), (lambda _: read_state(args.state)) if args.state else None,
+        fleet = Fleet(Config(args.config), state_path=args.state,
                       storage=args.state.parent if args.state else None)
     try:
         fleet.snapshot()

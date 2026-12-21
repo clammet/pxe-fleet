@@ -10,9 +10,31 @@ import time
 
 from ..config import ConfigError, architecture
 from .config import Conflict, FIELDS, client_view, suffix, thermostat_profile
+from .rollout import changes, rollout
 from .thermostat import revision, save_seed, seed_path
 
 STALE_SECONDS = 120
+
+# The build worker reports short phase names shared with controller tooling.
+BUILD_LABELS = {
+    "Checking generation": "Checking the client OS and settings",
+    "Checking target": "Comparing the requested OS with the published boot target",
+    "Preparing SD updates": "Preparing SD boot files on the controller. The card is unchanged.",
+    "Syncing generation to disk": "Saving the OS image and boot files on the controller",
+    "Already published": "OS already published. No new rollout needed.",
+    "Boot target published": "Network boot files published for the next boot.",
+    "Generation quarantined": "OS blocked after a failed rollout or rollback. Retry or change the image.",
+    "Waiting for existing rollout": "Waiting for the current OS rollout before building another image",
+    "OS check complete": "OS check complete. See each client for deployment status.",
+}
+
+
+def build_labels(result):
+    for job in [result.get("build"), *result.get("jobs", {}).values()]:
+        if job and job.get("phase") in BUILD_LABELS:
+            job["phase"] = BUILD_LABELS[job["phase"]]
+    for event in result.get("events", []):
+        event["message"] = BUILD_LABELS.get(event["message"], event["message"])
 
 
 def read_state(path):
@@ -44,6 +66,7 @@ def locations(storage, client, entry):
 
 def describe(client, entry, now, monitoring, storage=None):
     desired = client_view(client)
+    deployment = rollout(desired, entry, storage)
     registered = entry.get("client")
     report = entry.get("reported") or {}
     sd = report.get("sd") or {}
@@ -70,6 +93,10 @@ def describe(client, entry, now, monitoring, storage=None):
         status, reason = "attention", "The SD boot update reported an error."
     elif report.get("update_error"):
         status, reason = "attention", "The client reported an application update error. Check the client log."
+    elif deployment["stage"] in ("trial", "staged") or (
+            deployment["stage"] in ("health", "sd_needed") and pending.get("started") is not None
+            and now - pending["started"] < STALE_SECONDS):
+        status, reason = "waiting", "Waiting for the client to finish boot checks."
     elif not report.get("healthy"):
         status, reason = "attention", "Health checks have not passed. The client may still be starting."
     else:
@@ -82,6 +109,7 @@ def describe(client, entry, now, monitoring, storage=None):
 
     return {
         **desired, "architecture": architecture(client["model"]), "thermostat_revision": seed,
+        "rollout": deployment,
         "locations": locations(storage, client, entry) if storage else None,
         "pending_since": pending.get("started"), "update_failed": bool(report.get("update_error")),
         "update_phase": update_phase if update_phase in ("packages", "services", "containers", "sync") else None,
@@ -97,10 +125,11 @@ def describe(client, entry, now, monitoring, storage=None):
 
 
 class Fleet:
-    def __init__(self, config, reports=None, controller=None, storage=None):
+    def __init__(self, config, reports=None, controller=None, storage=None, *, state_path=None):
         self.storage = storage
         self.config = config
-        self.reports = reports
+        self.state_path = state_path
+        self.reports = (lambda _: read_state(state_path)) if state_path else reports
         self.controller = controller
         self.lock = Lock()
         self.events = deque(maxlen=200)
@@ -125,25 +154,25 @@ class Fleet:
                 if any(old[k] != client[k] for k in FIELDS | {"alpine"}):
                     self.record(now, client, "Configuration changed")
                 if client["reason"] != old["reason"]:
-                    self.record(now, client, client["reason"])
-                if client["reported"] != old["reported"] and client["reported"]:
-                    self.record(now, client, "Reported generation " + client["reported"][:8])
-                if client["pending"] and client["pending"] != old["pending"]:
-                    self.record(now, client, "Rollout pending for " + client["pending"][:8])
-                if client["active"] and client["active"] != old["active"]:
-                    self.record(now, client, "Confirmed generation " + client["active"][:8])
-                if client["failed"] > old["failed"]:
-                    self.record(now, client, "Generation quarantined")
+                    if client["status"] == "offline" or (client["status"] == "attention" and not client["sd_failed"]):
+                        self.record(now, client, client["reason"])
+                    elif old["status"] == "offline":
+                        self.record(now, client, "Client reports resumed.")
+                    elif old["status"] == "attention" and client["status"] == "online" and old["update_failed"]:
+                        self.record(now, client, "The client cleared its application update error.")
+                for message in changes(old, client):
+                    self.record(now, client, message)
                 if client["updating"] != old["updating"]:
-                    self.record(now, client, "Update started" if client["updating"] else "Update ended")
-                if old["boot_id"] and client["boot_id"] and old["boot_id"] != client["boot_id"]:
-                    self.record(now, client, "New boot detected")
+                    work = "Application data sync" if client["alpine"] else "Application update"
+                    result = "started" if client["updating"] else "failed" if client["update_failed"] else "finished"
+                    self.record(now, client, f"{work} {result}")
         self.previous = current
 
     def snapshot(self, request=None):
         with self.lock:
             now = time.time()
             result = self.controller.snapshot() if self.controller else dict(controller_status=None, server=None)
+            build_labels(result)
             status = result["controller_status"]
             monitoring = self.reports is not None and status in (None, "running")
             result.update(now=now, demo=self.config.path is None, monitoring=monitoring, thermostat=self.thermostat)

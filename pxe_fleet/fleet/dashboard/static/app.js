@@ -9,7 +9,7 @@ $("#home-stack").hidden = location.pathname !== "/fleet/";
 const statuses = {online: "Online", attention: "Needs attention", offline: "Offline",
                   waiting: "Waiting", unknown: "Unknown"};
 const columns = {hostname: "Client", status: "Status", ip: "IP address", model: "Model",
-                 image: "Boot image", deployment: "Deployment", last_seen: "Last seen"};
+                 image: "Network OS", deployment: "Deployment", last_seen: "Last seen"};
 let data, updatedAt, timer, selected, sorting = "", direction = 1, busy = false;
 let view = localStorage.getItem("view") === "grid" ? "grid" : "list";
 
@@ -112,25 +112,16 @@ function appStatus(c) {
   return c.last_update ? "Successful" : "No result";
 }
 
-function updateStatus(c) {
-  if (c.sd_failed) return "SD update failed";
-  if (c.trial) return "SD trial boot";
-  if (c.pending) {
-    if (c.reported === c.pending) return "Checking health";
-    return c.pending_since ? "Awaiting reboot" : "Awaiting client";
-  }
-  if (c.updating || c.update_failed) return appStatus(c);
-  if (c.active && c.reported && c.active !== c.reported) return "Awaiting reboot";
-  return c.active ? "Confirmed" : "No active root";
-}
-
 function deployment(c) {
   if (c.thermostat_revision === "missing") return "Missing config.toml";
-  const job = c.build;
+  if (c.thermostat_revision === "unavailable") return "Cannot read config.toml";
+  if (!data.monitoring) return "Not monitored";
   if (c.needs_reload) return "Settings pending";
-  if (job?.status === "blocked") return "Waiting for rollout";
-  if (["queued", "running", "failed"].includes(job?.status)) return job.phase;
-  return updateStatus(c);
+  const {stage, title} = c.rollout;
+  if (c.pending || c.trial || c.sd_failed || stage.startsWith("sd_") || stage === "staged") return title;
+  if (["queued", "running", "failed"].includes(c.build?.status)) return c.build.phase;
+  if (c.updating || c.update_failed) return appStatus(c);
+  return title;
 }
 
 function jobDetails(c) {
@@ -140,7 +131,7 @@ function jobDetails(c) {
   return `<h3>OS build · ${c.architecture}</h3>
     <div class="job"><strong class="${job.status === "failed" ? "danger" : ""}">${escapeHTML(job.phase)}</strong>
       <span>${timing}</span></div>
-    ${job.generation ? `<code>${escapeHTML(job.generation)}</code>` : ""}
+    ${job.generation ? `OS ID <code>${escapeHTML(job.generation)}</code>` : ""}
     ${job.status === "failed" ? "<p>Check the controller log for this build stage.</p>" : ""}`;
 }
 
@@ -156,7 +147,7 @@ function rootDetails(c) {
       <strong>${root.roles.join(" · ")}</strong>
       ${path(root.available ? "Controller" : "Missing on controller", root.path)}
       ${root.export ? path("NFS root", (data.server ? data.server + ":" : "") + root.export) : ""}
-    </div>`).join("") || "<p>No generations published yet.</p>"}
+    </div>`).join("") || "<p>No OS images published yet.</p>"}
     ${path("TFTP directory", locations.boot)}
     ${locations.appdata ? path(c.alpine ? "Private application data" : "Application data", locations.appdata) : ""}`;
 }
@@ -263,7 +254,7 @@ function render() {
   $("#activity").hidden = !activity;
   $("#clients").hidden = activity;
   if (activity) {
-    $("#activity").innerHTML = `<div class="intro">Build stages and observed changes · Latest 200 events</div>` +
+    $("#activity").innerHTML = `<div class="intro">Latest 200 events · OS IDs identify network images. SD revisions identify boot files on the card.</div>` +
       (data.activity.map(e => `<div class="event"><strong>${escapeHTML(e.hostname)}</strong><span>${escapeHTML(e.message)}</span>${since(e.time)}</div>`).join("") ||
       '<div class="empty">No changes observed yet. Client health, configuration and boot changes will appear here.</div>');
     return;
@@ -380,18 +371,21 @@ function details(serial) {
       `<button class="button" id="thermostat">${c.thermostat_revision === "missing" ? "Add" : "Replace"} config.toml</button>` : ""}
     ${c.needs_reload ? "<p>The controller is still using an earlier configuration.</p>" : ""}
     ${facts([["Last seen", since(c.last_seen)], ["IP address", c.ip], ["Model", model(c)],
-             ["Boot image", imageLabel(c)], ["SD updates", c.sd_updates ? "Enabled" : "Disabled"],
+             ["Network OS", imageLabel(c)], ["SD updates", c.sd_updates ? "Enabled" : "Disabled"],
              ["SSH configuration", keys.length ? `<code>ssh root@${c.ip}</code> · ${c.ssh_authorized_keys ? "Client keys" : "Fleet keys"}` : "Disabled"]])}
-    ${jobDetails(c)}
-    <h3>Rollout · ${escapeHTML(updateStatus(c))}</h3>
+    <h3>Rollout · ${data.monitoring ? escapeHTML(c.rollout.title) : "Not monitored"}</h3>
+    ${data.monitoring ? `<p>${c.status === "offline" ? "At last contact · " : ""}${escapeHTML(c.rollout.detail)}</p>` : ""}
+    ${c.rollout.slot ? facts([["Booted SD partition", String(c.rollout.slot)],
+             ["Running SD revision", escapeHTML(c.rollout.revision?.slice(0, 12))],
+             ["Target SD revision", escapeHTML(c.rollout.target?.slice(0, 12))]]) : ""}
     ${c.pending_since ? `<p>Started ${since(c.pending_since)} · Health deadline ${scheduled(c.pending_since + data.timeout)}</p>` : ""}
-    ${facts([["Reported", escapeHTML(c.reported)], ["Active", escapeHTML(c.active)],
-             ["Pending", escapeHTML(c.pending)], ["Previous", escapeHTML(c.previous)],
-             ["Failed generations", String(c.failed)]])}
+    ${facts([["Reported OS", escapeHTML(c.reported)], ["Active OS", escapeHTML(c.active)],
+             ["Pending OS", escapeHTML(c.pending)], ["Previous OS", escapeHTML(c.previous)],
+             ["Blocked OS images", String(c.failed)]])}
+    ${jobDetails(c)}
     <h3>${c.alpine ? "Application data sync" : "Application updates"}</h3>
     ${facts([["Last report", escapeHTML(appStatus(c))],
              ["Last success", c.last_update ? since(c.last_update) : "—"], ["Next attempt", scheduled(c.next_update)]])}
-    ${c.trial ? "<p>SD trial boot in progress</p>" : ""}
     ${rootDetails(c)}
     ${c.boot_options.length ? `<h3>Boot options</h3><pre>${escapeHTML(c.boot_options.join("\n"))}</pre>` : ""}`,
     data.writable ? `<button class="link danger" id="remove">Remove client</button>
@@ -528,12 +522,16 @@ function edit(c) {
 $("#add").onclick = () => edit(null);
 $("#help").onclick = () => show("Dashboard help", `
   <h3>Monitoring</h3><p>This view refreshes every 3 seconds. Online clients passed their last health check.
-  An unconfirmed health check or update error needs attention. After two minutes without a report a client appears offline.
-  Waiting clients have never reported.</p>
-  <h3>Configuration</h3><p>Choose Add client to register a Pi. Select an existing client to inspect its boot generations or edit it.
+  Waiting includes first contact and boot checks. After two minutes without a report a client appears offline.</p>
+  <h3>Boot checks</h3><p>The client checks services about every 30 seconds and requires 60 seconds of healthy results.
+  This checks service status, which does not guarantee sensor readings or MQTT connectivity.</p>
+  <p>If SD firmware, device trees, boot settings or the loader differ, the Pi updates the inactive SD slot and
+  reboots once to test it. The previous slot remains the default until service checks pass again.
+  Both slots load the OS over the network.</p>
+  <h3>Configuration</h3><p>Choose Add client to register a Pi. Select an existing client to inspect its OS images and SD boot files or edit it.
   Storage and serial are fixed after creation.
   Update DHCP reservations separately. The controller applies changes automatically and checks affected builds.
-  A published generation still needs a healthy client report before it becomes active.</p>
+  A published OS image still needs a healthy client report before it becomes active.</p>
   <h3>OS checks</h3><p>Check for updates runs the normal build and rollout process for all clients. Changed images can trigger client reboots.</p>
   ${data?.demo ? "<p>Demo mode uses simulated reports. Your edits disappear when the dashboard process stops.</p>" : ""}`);
 

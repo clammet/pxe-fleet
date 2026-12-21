@@ -428,8 +428,21 @@ inspect its build result, application updates or Alpine sync, SD trial,
 health deadline, active and pending generations, previous root, TFTP and
 application data paths. Locations are relative to the controller's filesystem
 namespace. Agent updates are sampled with health reports, so a short update can
-finish between reports. **Activity** includes build stages even if the browser
-was closed. Build details and events reset when the controller stops.
+finish between reports.
+
+**Deployment** distinguishes the network OS image from the SD boot files.
+A different SD revision can require a one-time trial reboot even when the
+OS ID stays the same. Open the client for the booted partition, reported and
+target SD revisions, and the next step. On RAM clients, the SD journal also
+shows when the inactive slot has been written and verified. NFS clients keep
+that journal locally, so the dashboard may go straight from an expected reboot
+to the trial. During the trial the previous slot remains the default until the
+client sees 60 seconds of healthy services. The service check does not verify
+sensor readings or MQTT connectivity.
+
+**Activity** includes build stages and observed rollout transitions even when
+the browser is closed. It retains the latest 200 events in memory. Build details
+and events reset when the controller stops.
 
 ### Run a standalone dashboard
 
@@ -455,8 +468,9 @@ PYTHONPATH=pxe_fleet python3 -m fleet.dashboard --config ./fleet.yaml --state ./
 - The standalone dashboard defaults to loopback and port 8080.
   Use `--bind`, `--port` and `--origin` to change the listener.
 - The browser refreshes every three seconds. Clients with no reports are waiting.
-  Reports older than two minutes appear offline. The activity view shows changes
-  observed during polling and resets when the dashboard process stops.
+  Reports older than two minutes appear offline. The dashboard samples state
+  changes in the background. Brief transitions can fall between samples, and
+  activity resets when the dashboard process stops.
   Live build stages and manual checks require the integrated dashboard.
   Omit `--state` to use the editor without monitoring.
 - Add Raspberry Pi OS clients or choose the included Alpine MQTT thermostat
