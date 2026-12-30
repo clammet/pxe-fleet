@@ -1,13 +1,11 @@
 """OpenRC services and private appdata for a Fleet RAM generation."""
 import ctypes
-import hashlib
 import http.client
 import json
 import logging
 from logging.handlers import SysLogHandler
 import os
 from pathlib import Path
-import ssl
 import stat
 import subprocess
 import sys
@@ -15,9 +13,9 @@ import tempfile
 import time
 
 if __package__:
-    from .client import DATA, agent, output, run
+    from .client import DATA, agent, output, private_request, run
 else:
-    from client import DATA, agent, output, run
+    from client import DATA, agent, output, private_request, run
 
 LOG = logging.getLogger("fleet-alpine")
 MAX_FILE = 4096
@@ -42,24 +40,8 @@ class AppData:
         self.saved = {}
 
     def request(self, update=None):
-        spec = self.spec
-        path = f"/v1/clients/{spec['serial']}/ram/{spec['generation']}/state"
-        # This pinned TLS connection also works before a diskless Pi gets time
-        # from NTP. Validate the peer before sending the application token.
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-        connection = http.client.HTTPSConnection(spec["server_ip"], spec["ram_https_port"],
-                                                timeout=5, context=context)
-        try:
-            connection.connect()
-            der = connection.sock.getpeercert(binary_form=True)
-            if hashlib.sha256(der).hexdigest() != spec["ram_tls"]["certificate"]:
-                raise ValueError("Fleet HTTPS certificate pin mismatch")
-            body = None if update is None else json.dumps(update, ensure_ascii=False).encode()
-            headers = {"Authorization": "Bearer " + spec["token"]}
-            connection.request("GET" if body is None else "POST", path, body=body, headers=headers)
-            reply = connection.getresponse()
+        body = None if update is None else json.dumps(update, ensure_ascii=False).encode()
+        with private_request(self.spec, "state", body) as reply:
             if reply.status == 409 and update is not None:
                 return None
             if reply.status != 200:
@@ -68,8 +50,6 @@ class AppData:
             if len(data) > MAX_STATE:
                 raise ValueError("Fleet appdata reply is too large")
             return json.loads(data)
-        finally:
-            connection.close()
 
     def prepare(self):
         if self.layout is None:
@@ -155,9 +135,11 @@ def main():
     for name in services:
         run(["rc-service", name, "start"], timeout=20)
 
+    monitored = [*services, "sshd"] if spec["ssh_authorized_keys"] else services
+
     def healthy(_spec):
         return all(subprocess.run(["rc-service", "-q", name, "status"], timeout=5).returncode == 0
-                   for name in services)
+                   for name in monitored)
 
     def reboot(tryboot):
         try:

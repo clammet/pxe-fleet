@@ -10,6 +10,7 @@ import tempfile
 
 from . import images
 from .build import chroot_mounts, install_authorized_keys, put
+from .client import HOST_KEY
 from .config import https
 from .util import capture, digest, run
 
@@ -95,14 +96,13 @@ def configure_ssh(root, keys):
     if not keys:
         return
     install_authorized_keys(root, keys)
-    # OpenRC generates a fresh host identity in the RAM overlay at boot.
+    put(root, "etc/init.d/fleet-ssh", (HERE.parent / "assets/fleet-ssh").read_bytes(), 0o755)
     put(root, "etc/ssh/sshd_config",
-        "HostKey /etc/ssh/ssh_host_ed25519_key\nAllowUsers root\n"
+        f"HostKey {HOST_KEY}\nAllowUsers root\n"
         "PermitRootLogin prohibit-password\nAuthenticationMethods publickey\n"
         "PasswordAuthentication no\nKbdInteractiveAuthentication no\nSubsystem sftp internal-sftp\n")
     put(root, "etc/conf.d/sshd",
-        "key_types_to_generate=ed25519\nrc_before=fleet-alpine\n"
-        "start_post() { ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub; }\n")
+        "sshd_disable_keygen=yes\nrc_need=fleet-ssh\nrc_before=fleet-alpine\n")
     link = root / "etc/runlevels/default/sshd"
     link.parent.mkdir(parents=True, exist_ok=True)
     link.symlink_to("../../init.d/sshd")

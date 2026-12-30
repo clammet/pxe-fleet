@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """Standalone Pi agent; copied into each OS generation (standard library only)."""
+import base64
 import concurrent.futures
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import hmac
+import http.client
 import json
 import logging
 import os
 from pathlib import Path
 import secrets
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -18,6 +22,7 @@ import urllib.request
 
 LOG = logging.getLogger("fleet-client")
 DATA = Path("/appdata")
+HOST_KEY = Path("/run/fleet-ssh/ssh_host_ed25519_key")
 
 
 def run(args, **kwargs):
@@ -26,6 +31,67 @@ def run(args, **kwargs):
 
 def output(args):
     return run(args, stdout=subprocess.PIPE, text=True).stdout.strip()
+
+
+@contextmanager
+def private_request(spec, resource, body=None):
+    # A diskless Pi may not have wall time yet. Verify the exact certificate
+    # before sending the client token, without relying on NTP or a CA store.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    connection = http.client.HTTPSConnection(spec["server_ip"], spec["ram_https_port"],
+                                             timeout=5, context=context)
+    try:
+        connection.connect()
+        der = connection.sock.getpeercert(binary_form=True)
+        if hashlib.sha256(der).hexdigest() != spec["ram_tls"]["certificate"]:
+            raise ValueError("Fleet HTTPS certificate pin mismatch")
+        path = f"/v1/clients/{spec['serial']}/ram/{spec['generation']}/{resource}"
+        headers = {"Authorization": "Bearer " + spec["token"]}
+        connection.request("GET" if body is None else "POST", path, body=body, headers=headers)
+        yield connection.getresponse()
+    finally:
+        connection.close()
+
+
+def host_fingerprint(path):
+    # Derive the public key from the actual private file, never a .pub sidecar.
+    algorithm, blob, *_ = output(["ssh-keygen", "-y", "-P", "", "-f", path]).split()
+    if algorithm != "ssh-ed25519":
+        raise ValueError("Expected an Ed25519 SSH host key")
+    digest = hashlib.sha256(base64.b64decode(blob, validate=True)).digest()
+    return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
+
+
+def install_host_key(spec, destination=HOST_KEY):
+    for attempt in range(5):
+        try:
+            with private_request(spec, "ssh-host-key") as reply:
+                if reply.status != 200:
+                    raise RuntimeError(f"Fleet SSH host key returned HTTP {reply.status}")
+                # Read the current registration even when booting an older generation.
+                expected = reply.getheader("X-Fleet-SSH-Fingerprint")
+                key = reply.read(4097)
+            break
+        except (OSError, http.client.HTTPException):
+            if attempt == 4:
+                raise
+            time.sleep(2)
+    if not 0 < len(key) <= 4096:
+        raise ValueError("Invalid SSH host key size")
+    destination.parent.mkdir(mode=0o700, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as stream:
+        pending = Path(stream.name)
+        try:
+            stream.write(key)
+            stream.flush()
+            if host_fingerprint(pending) != expected:
+                raise ValueError("Fleet SSH host fingerprint mismatch")
+            pending.replace(destination)
+        finally:
+            pending.unlink(missing_ok=True)
+    print("Fleet SSH host key (ED25519)", expected)
 
 
 def unit_quote(value):
@@ -185,10 +251,6 @@ def prepare(spec):
     if not registry_auth.exists():
         registry_auth.write_text('{"auths":{}}\n')
         registry_auth.chmod(0o600)
-    ssh = data_directory(".fleet/ssh")
-    hostkey = ssh / "ssh_host_ed25519_key"
-    if not hostkey.exists():
-        run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(hostkey)])
     for bind in spec["apt"]["persistent"]:
         target = Path(bind["target"])
         if target.is_symlink():
@@ -215,6 +277,8 @@ def prepare(spec):
 
 def healthy(spec):
     services = ["fleet-prepare.service", *spec["apt"]["services"], *("fleet-" + a["name"] + ".service" for a in spec["containers"])]
+    if spec["ssh_authorized_keys"]:
+        services.append("ssh.service")
     return all(subprocess.run(["systemctl", "is-active", "--quiet", s]).returncode == 0 for s in services)
 
 
@@ -318,7 +382,7 @@ def agent(spec, *, ready_check=healthy, update=update_apps, reboot=systemd_reboo
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     spec = json.loads(Path("/etc/pxe-fleet.json").read_text())
-    {"prepare": prepare, "agent": agent, "stage": stage}[sys.argv[1]](spec)
+    {"prepare": prepare, "agent": agent, "stage": stage, "host-key": install_host_key}[sys.argv[1]](spec)
 
 
 if __name__ == "__main__":

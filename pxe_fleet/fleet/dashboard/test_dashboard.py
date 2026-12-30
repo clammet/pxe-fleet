@@ -413,7 +413,8 @@ class DashboardTest(unittest.TestCase):
 
     def test_state_projection_health_transitions_and_secrets(self):
         report = dict(generation="a" * 24, healthy=True, nonce="private-nonce")
-        entry = dict(token="private-token", reported=report, pending=dict(generation="b" * 24),
+        entry = dict(token="private-token", ssh_host_fingerprint="SHA256:" + "x" * 43,
+                     reported=report, pending=dict(generation="b" * 24),
                      client=dict(key="private-setting"), last_seen=time.time())
 
         def refresh():
@@ -426,6 +427,7 @@ class DashboardTest(unittest.TestCase):
             return result["clients"][0]
 
         client = refresh()
+        self.assertEqual(client["ssh_host_fingerprint"], entry["ssh_host_fingerprint"])
         self.assertEqual(client["status"], "online")
         self.assertEqual(client["reported"], "a" * 24)
         self.assertEqual(client["pending"], "b" * 24)

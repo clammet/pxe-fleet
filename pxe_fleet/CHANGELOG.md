@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Keep an Ed25519 host key per SSH-enabled registration across RAM and NFS boots.
+  Show its fingerprint in client details and support deliberate rotation with
+  `fleet.ctl rotate-ssh-key`. Existing clients change keys once on the first
+  updated boot. Allow the Fleet HTTPS port for SSH-enabled clients.
 - Run PXE Fleet as a standalone container with a fleet YAML file.
 - Add a systemd Podman Quadlet for MicroOS with persistent host storage.
 - Keep controller CLI and server changes out of the client OS build fingerprint.

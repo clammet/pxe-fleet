@@ -109,6 +109,7 @@ def describe(client, entry, now, monitoring, storage=None):
 
     return {
         **desired, "architecture": architecture(client["model"]), "thermostat_revision": seed,
+        "ssh_host_fingerprint": entry.get("ssh_host_fingerprint"),
         "rollout": deployment,
         "locations": locations(storage, client, entry) if storage else None,
         "pending_since": pending.get("started"), "update_failed": bool(report.get("update_error")),

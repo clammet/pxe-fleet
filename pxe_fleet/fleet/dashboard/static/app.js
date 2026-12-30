@@ -373,6 +373,9 @@ function details(serial) {
     ${facts([["Last seen", since(c.last_seen)], ["IP address", c.ip], ["Model", model(c)],
              ["Network OS", imageLabel(c)], ["SD updates", c.sd_updates ? "Enabled" : "Disabled"],
              ["SSH configuration", keys.length ? `<code>ssh root@${c.ip}</code> · ${c.ssh_authorized_keys ? "Client keys" : "Fleet keys"}` : "Disabled"]])}
+    ${keys.length && c.ssh_host_fingerprint ? `<div class="path">
+      <h3>Registered SSH fingerprint · Ed25519</h3>
+      <code>${escapeHTML(c.ssh_host_fingerprint)}</code></div>` : ""}
     <h3>Rollout · ${data.monitoring ? escapeHTML(c.rollout.title) : "Not monitored"}</h3>
     ${data.monitoring ? `<p>${c.status === "offline" ? "At last contact · " : ""}${escapeHTML(c.rollout.detail)}</p>` : ""}
     ${c.rollout.slot ? facts([["Booted SD partition", String(c.rollout.slot)],

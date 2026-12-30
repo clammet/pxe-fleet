@@ -1,4 +1,4 @@
-"""HTTPS transport for verified RAM roots and small, private app snapshots."""
+"""HTTPS transport for RAM roots, private app snapshots and SSH host keys."""
 import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
@@ -126,7 +126,7 @@ def handler(store):
                 pass
 
         def locate(self):
-            match = re.fullmatch(r"/v1/clients/([a-f0-9]{8})/ram/([a-f0-9]{24})/(root|state)", self.path)
+            match = re.fullmatch(r"/v1/clients/([a-f0-9]{8})/ram/([a-f0-9]{24})/(root|state|ssh-host-key)", self.path)
             if not match:
                 self.send_error(404)
                 return None
@@ -136,7 +136,11 @@ def handler(store):
                 self.send_error(403)
                 return None
             directory = store.root(serial, generation).parent
-            if not (directory / "root.squashfs").is_file():
+            if resource != "root" and not hmac.compare_digest(
+                    "Bearer " + entry["token"], self.headers.get("Authorization", "")):
+                self.send_error(403)
+                return None
+            if resource != "ssh-host-key" and not (directory / "root.squashfs").is_file():
                 self.send_error(404)
                 return None
             return entry, directory, resource
@@ -146,6 +150,9 @@ def handler(store):
             if location is None:
                 return
             entry, directory, resource = location
+            if resource == "ssh-host-key":
+                self.host_key(entry, directory)
+                return
             if resource == "state":
                 self.appdata(entry, directory)
                 return
@@ -165,11 +172,33 @@ def handler(store):
                 else:
                     self.appdata(entry, directory)
 
-        def appdata(self, entry, directory):
-            token = self.headers.get("Authorization", "")
-            if not hmac.compare_digest("Bearer " + entry["token"], token):
+        def host_key(self, entry, directory):
+            serial = entry["client"]["serial"]
+            try:
+                with store.lock:
+                    if (store.state["clients"].get(serial) is not entry
+                            or directory.name not in (entry["active"], store.desired(serial))):
+                        raise ValueError("Unpublished generation")
+                    manifest = json.loads((directory / "manifest.json").read_text())
+                    fingerprint = entry.get("ssh_host_fingerprint")
+                    if not fingerprint or not manifest.get("ssh_enabled"):
+                        raise ValueError("SSH unavailable for this generation")
+                    key = store.host_key(serial).read_bytes()
+            except ValueError:
                 self.send_error(403)
                 return
+            except (OSError, RuntimeError):
+                self.send_error(500)
+                return
+            self.send_response(200)
+            self.send_header("X-Fleet-SSH-Fingerprint", fingerprint)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(key)))
+            self.end_headers()
+            self.wfile.write(key)
+
+        def appdata(self, entry, directory):
             try:
                 update = None
                 if self.command == "POST":

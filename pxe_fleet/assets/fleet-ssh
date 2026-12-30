@@ -1,0 +1,9 @@
+#!/sbin/openrc-run
+
+depend() {
+    need networking
+}
+
+start() {
+    /usr/bin/python3 /usr/local/lib/pxe-fleet/client.py host-key
+}

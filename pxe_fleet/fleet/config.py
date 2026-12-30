@@ -147,6 +147,11 @@ def ssh_keys(value):
     return result
 
 
+def needs_https(cfg):
+    return any("alpine" in c or c.get("ssh_authorized_keys", cfg["ssh_authorized_keys"])
+               for c in cfg.get("clients", []))
+
+
 def validate(raw, *, require_client=True):
     cfg = copy.deepcopy(raw)
     keys(cfg, "server_ip control_port ram_https_port os_check_hours app_update_minutes boot_timeout_seconds min_free_gib dns ssh_authorized_keys image image_armhf clients", "fleet")
@@ -277,7 +282,7 @@ def validate(raw, *, require_client=True):
                     fail("read_only must be a boolean")
         if "alpine" in c:
             validate_alpine(c)
-    if ("ram_https_port" in raw or any("alpine" in c for c in clients)) and cfg["ram_https_port"] in (cfg["control_port"], 2049):
+    if ("ram_https_port" in raw or needs_https(cfg)) and cfg["ram_https_port"] in (cfg["control_port"], 2049):
         fail("ram_https_port conflicts with the Fleet control or NFS port")
     return cfg
 

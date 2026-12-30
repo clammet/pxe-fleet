@@ -43,7 +43,8 @@ requires updating network boot configuration and rebooting clients manually;
 already booted NFS-mode clients still depend on their original NFS server address.
 
 Allow UDP 69 and TFTP's negotiated UDP transfers, TCP 2049 for NFSv4.1, and the
-configured control TCP port (8099 by default). Do not run another NFS/TFTP server
+configured control TCP port (8099 by default). Alpine and all SSH-enabled clients
+also need the HTTPS port (TCP 8100 by default). Do not run another NFS/TFTP server
 on the same host. Use a trusted LAN or provisioning VLAN. TFTP
 and NFS AUTH_SYS are not encrypted or authenticated against hostile LAN clients.
 Signed control replies prevent unauthenticated reboot commands, but this is
@@ -60,6 +61,7 @@ not a secure-boot system. Root exports are restricted to each reserved address.
 | `boot_timeout_seconds` | 900 | Time after contact/reboot request to confirm health |
 | `min_free_gib` | 8 | Stop staging before disk space becomes critical |
 | `control_port` | 8099 | Signed client report/reboot endpoint |
+| `ram_https_port` | 8100 | Pinned HTTPS for SSH host keys, Alpine images and private appdata |
 | `ssh_authorized_keys` | `[]` | Root SSH public keys; SSH is disabled when empty |
 | `image` | `{}` | Optional fixed ARM64 HTTPS image URL and SHA256 |
 | `image_armhf` | `{}` | Optional fixed 32-bit Raspberry Pi OS image URL and SHA256 for Pi 1/2 |
@@ -78,10 +80,32 @@ sets `ssh_authorized_keys: []` on the client. SSH is off with no effective keys.
 Key changes take effect when the client boots the replacement generation.
 Older generations retain their original keys, including after rollback.
 
-Connect with `ssh root@<client-ip>`. On Alpine, OpenRC starts SSH independently
-of application provisioning. It generates an Ed25519 host key in RAM and prints
-the fingerprint on the console at every boot. Verify the new fingerprint before
-accepting a changed host key. The in-memory Fleet log is at `/run/fleet.log`.
+Open **Client details** over a trusted dashboard connection. Compare the
+**Registered SSH fingerprint** with the SHA256 fingerprint shown by
+`ssh root@<client-ip>` before accepting it. Fleet creates one Ed25519 host key
+per registration when SSH is first enabled. Changing login keys, disabling and
+re-enabling SSH, rebooting, updating and rolling back all preserve that identity.
+Removing and re-adding the client creates a new one.
+
+Existing clients can stay registered. Wait for the first updated generation to
+boot before verifying the new key. Expect a one-time change in both RAM and NFS
+mode. After verifying the fingerprint, remove the stale entry with
+`ssh-keygen -R <client-hostname>` (or the IP used to connect), then reconnect
+and check the fingerprint again. Generations built before this change retain
+their original SSH behavior if booted again.
+
+Back up the controller's `private/<serial>/.ssh` directory, `state.json` and
+`ram-https.pem` together. At boot, Fleet checks the controller certificate pin,
+authenticates with the client token and retrieves the key into root-only RAM
+storage. The controller checks the reserved IP and allows only SSH-enabled
+active or pending generations. A failed download or fingerprint mismatch keeps
+SSH stopped and prevents health confirmation. On Alpine, SSH starts independently
+of application provisioning. The in-memory Fleet log is at `/run/fleet.log`.
+
+For deliberate rotation, power off the client with no rollout pending, then run
+`sudo podman exec pxe-fleet python3 -m fleet.ctl rotate-ssh-key 1234abcd` with
+its serial suffix. Wait for the registered fingerprint to change before powering
+the client on. Rotation takes effect at the next boot and preserves appdata.
 
 ## Client storage mode
 
@@ -126,8 +150,8 @@ the packaged defaults; container volumes start empty. The existing `apt.persiste
 and container `volumes` mappings still select isolated appdata directories, but
 **they are volatile in RAM mode**. There is no checkpointing, write-through,
 background synchronization or import from the server's appdata. Runtime APT
-updates, downloaded container images, logs, appdata, registry login credentials
-and SSH host keys are lost on reboot, including automatic update reboots.
+updates, downloaded container images, logs, appdata and registry login credentials
+are lost on reboot, including automatic update reboots.
 The next boot loads the centrally built OS/apps and pulls configured containers.
 Use this mode for stateless/reconstructible workloads.
 

@@ -4,12 +4,14 @@ import logging
 from pathlib import Path
 import secrets
 import shutil
+import tempfile
 import threading
 import time
 
 from . import alpine, images
 from .build import prepare_client, stage_applications
 from .boot import sd_payload
+from .client import host_fingerprint
 from .sdmedia import prepare_updates
 from .storage import container_disk
 from .config import architecture, client_spec, kernel_flavor
@@ -41,6 +43,49 @@ class Store:
     def save(self):
         write_json(self.path / "state.json", self.state)
 
+    def host_key_directory(self, serial, *, create=False):
+        # A dot-prefixed directory cannot collide with an Alpine appdata name.
+        directory = self.path
+        for name in ("private", serial, ".ssh"):
+            directory /= name
+            if directory.is_symlink():
+                raise ValueError("Unsafe SSH host key directory")
+            if create:
+                directory.mkdir(mode=0o700, exist_ok=True)
+        return directory
+
+    def host_key(self, serial):
+        fingerprint = self.state["clients"][serial]["ssh_host_fingerprint"]
+        key = self.host_key_directory(serial) / digest(fingerprint)
+        if key.is_symlink() or not key.is_file():
+            raise RuntimeError(f"{serial}: registered SSH host key missing or unsafe. Restore it from backup.")
+        return key
+
+    def create_host_key(self, serial):
+        directory = self.host_key_directory(serial, create=True)
+        with tempfile.TemporaryDirectory(dir=directory) as tmp:
+            key = Path(tmp) / "key"
+            run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", serial, "-f", key])
+            fingerprint = host_fingerprint(key)
+            atomic_write(directory / digest(fingerprint), key.read_bytes(), 0o600)
+        return fingerprint
+
+    def rotate_host_key(self, serial):
+        with self.lock:
+            entry = self.state["clients"][serial]
+            if entry["pending"] or not entry.get("ssh_host_fingerprint"):
+                raise ValueError("SSH rotation requires a registered key and no pending rollout")
+            previous = self.host_key(serial)
+            # The journal switches fingerprints only after the new file is durable.
+            old = entry["ssh_host_fingerprint"]
+            entry["ssh_host_fingerprint"] = self.create_host_key(serial)
+            try:
+                self.save()
+            except BaseException:
+                entry["ssh_host_fingerprint"] = old
+                raise
+            previous.unlink()
+
     def register(self, cfg):
         with self.lock:
             for client in cfg["clients"]:
@@ -52,6 +97,11 @@ class Store:
                 if "alpine" not in client and client["os_storage"] != mode:
                     LOG.warning("%s: ignoring os_storage=%s; this client was created with os_storage=%s", serial, client["os_storage"], mode)
                     client["os_storage"] = mode
+                if client.get("ssh_authorized_keys", cfg["ssh_authorized_keys"]):
+                    if "ssh_host_fingerprint" not in entry:
+                        entry["ssh_host_fingerprint"] = self.create_host_key(serial)
+                    elif host_fingerprint(self.host_key(serial)) != entry["ssh_host_fingerprint"]:
+                        raise RuntimeError(f"{serial}: registered SSH host key changed unexpectedly")
                 entry["client"] = client
                 (self.path / "appdata" / serial).mkdir(parents=True, exist_ok=True)
             self.save()
@@ -138,7 +188,7 @@ class Store:
             resolved = alpine.resolve_bundle(bundle)
             client = {**client, "alpine": {**client["alpine"], "bundle": resolved}}
         spec = client_spec(cfg, client)
-        if "alpine" in client:
+        if "alpine" in client or spec["ssh_authorized_keys"]:
             spec.update(ram_tls=cfg["ram_tls"], ram_https_port=cfg["ram_https_port"])
         generation = digest({"base": fingerprint, "spec": spec})[:24]
         phase("Checking target", generation=generation)
@@ -178,7 +228,9 @@ class Store:
                 phase("Installing applications")
                 stage_applications(root, spec)
                 boot = root / "boot/firmware"
-            write_json(stage / "manifest.json", {"client": client, "generation": generation, "base": fingerprint, "created": time.time()}, 0o644)
+            write_json(stage / "manifest.json", {"client": client, "generation": generation, "base": fingerprint,
+                                                  "ssh_enabled": bool(spec["ssh_authorized_keys"]),
+                                                  "created": time.time()}, 0o644)
             flavor = kernel_flavor(client["model"])
             shutil.copy2(boot / ("fleet-kernel-" + flavor), boot / "fleet-kernel")
             shutil.copy2(boot / ("fleet-initrd-" + flavor), boot / "fleet-initrd")

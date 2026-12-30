@@ -1,0 +1,9 @@
+[Unit]
+Description=Retrieve the registered Fleet SSH host key
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/pxe-fleet-client.py host-key
+RemainAfterExit=yes

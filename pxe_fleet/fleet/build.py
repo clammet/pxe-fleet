@@ -194,7 +194,7 @@ def install_authorized_keys(root, keys):
 
 
 def prepare_client(root, spec, generation, token, data_export):
-    from .client import render_quadlet
+    from .client import HOST_KEY, render_quadlet
     config = {**spec, "generation": generation, "token": token}
     put(root, "etc/pxe-fleet.json", json.dumps(config), 0o600)
     put(root, "usr/local/lib/pxe-fleet-client.py", Path(__file__).with_name("client.py").read_bytes(), 0o755)
@@ -225,10 +225,13 @@ def prepare_client(root, spec, generation, token, data_export):
         put(root, "etc/pxe-fleet-env/" + app["name"], "".join(k + "=" + v + "\n" for k, v in app["environment"].items()), 0o600)
     for service in spec["apt"]["services"]:
         put(root, "etc/systemd/system/" + service + ".d/fleet.conf", "[Unit]\nRequires=fleet-prepare.service\nAfter=fleet-prepare.service\n")
-    # SSH identity persists separately from disposable OS generations.
-    put(root, "etc/ssh/sshd_config.d/00-fleet.conf", "PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin prohibit-password\nHostKey /appdata/.fleet/ssh/ssh_host_ed25519_key\n")
-    put(root, "etc/systemd/system/ssh.service.d/fleet.conf", "[Unit]\nRequires=fleet-prepare.service\nAfter=fleet-prepare.service\n")
     if spec["ssh_authorized_keys"]:
+        put(root, "etc/ssh/sshd_config.d/00-fleet.conf",
+            "PasswordAuthentication no\nKbdInteractiveAuthentication no\n"
+            f"PermitRootLogin prohibit-password\nHostKey {HOST_KEY}\n")
+        put(root, "etc/systemd/system/fleet-ssh.service", (ASSETS / "fleet-ssh.service").read_bytes())
+        put(root, "etc/systemd/system/ssh.service.d/fleet.conf",
+            "[Unit]\nRequires=fleet-ssh.service\nAfter=fleet-ssh.service\n")
         install_authorized_keys(root, spec["ssh_authorized_keys"])
         link = root / "etc/systemd/system/multi-user.target.wants/ssh.service"
         link.parent.mkdir(parents=True, exist_ok=True)

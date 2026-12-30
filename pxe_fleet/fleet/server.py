@@ -20,7 +20,7 @@ import time
 
 from . import alpine, ram
 from .build import Builder
-from .config import ConfigError, architecture, client_spec, parse_config, read_config, validate
+from .config import ConfigError, architecture, client_spec, needs_https, parse_config, read_config, validate
 from .images import discover
 from .progress import Controller, Superseded, phase
 from .state import Store
@@ -381,6 +381,8 @@ def requests(store):
                 command = request["command"]
                 if command == "check":
                     check = True
+                elif command == "rotate-ssh-key":
+                    store.rotate_host_key(request["serial"])
                 elif command == "retry":
                     entry = store.state["clients"][request["serial"]]
                     entry["failed"] = []
@@ -468,7 +470,7 @@ def run_controller(cfg, storage, stop, controller, path, data):
             clients = settings["clients"]
             if "ram_tls" in cfg:
                 settings["ram_tls"] = cfg["ram_tls"]
-            elif any("alpine" in c for c in clients) or (store.path / "ram-https.pem").exists():
+            elif needs_https(settings) or (store.path / "ram-https.pem").exists():
                 context, identity = ram.identity(store.path)
                 https = listeners.enter_context(listen(ram.Server, settings, "ram_https_port", store, context))
                 serve(https, listeners)
